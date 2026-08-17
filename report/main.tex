@@ -1,0 +1,49 @@
+\documentclass[11pt,a4paper,openany]{book}
+\usepackage[margin=2.5cm]{geometry}
+\usepackage{amsmath,amssymb,amsfonts,mathtools}
+\usepackage{booktabs,longtable,array,multirow}
+\usepackage{graphicx,xcolor}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,fit,shapes.geometric,calc,backgrounds}
+\usepackage{enumitem}
+\usepackage{tcolorbox}
+\usepackage{caption}
+\usepackage{subfiles}
+\usepackage[colorlinks=true,linkcolor=blue!60!black,urlcolor=blue!60!black]{hyperref}
+
+% ---------- Styles for pipeline diagrams ----------
+\tikzset{
+  data/.style={draw, rounded corners=2pt, fill=blue!8, minimum height=8mm, align=center, font=\small},
+  block/.style={draw, rounded corners=2pt, fill=orange!12, minimum height=8mm, align=center, font=\small},
+  expert/.style={draw, rounded corners=2pt, fill=green!12, minimum height=8mm, align=center, font=\small},
+  gate/.style={draw, diamond, aspect=2.2, fill=red!12, align=center, font=\small, inner sep=1pt},
+  loss/.style={draw, rounded corners=2pt, fill=purple!12, minimum height=8mm, align=center, font=\small},
+  arr/.style={-{Stealth[length=2.5mm]}, thick},
+}
+
+\newtcolorbox{plainwords}{colback=yellow!6,colframe=yellow!50!black,title=In simple words,fonttitle=\bfseries}
+\newtcolorbox{lesson}{colback=green!6,colframe=green!40!black,title=Lesson for our problem (IR $\to$ GPM rainfall),fonttitle=\bfseries}
+
+\title{\Huge Divide-and-Conquer Architectures for Rainfall Prediction\\[1ex]
+\Large A Detailed Survey of Pipelines: Mixture-of-Experts, Intensity-Binned Experts,\\ Two-Stage Cascades, and Long-Tail Corrections}
+\author{Compiled for the FlashFloods project}
+\date{July 2026}
+
+\begin{document}
+\maketitle
+\tableofcontents
+
+\subfile{ch00-taxonomy}
+\subfile{ch01-panet}
+\subfile{ch02-kgmoe}
+\subfile{ch03-mpmoe}
+\subfile{ch04-dpsformer}
+\subfile{ch05-oya}
+\subfile{ch06-leadsee}
+\subfile{ch07-wadepre}
+\subfile{ch08-recticast}
+\subfile{ch09-refine}
+\subfile{ch10-briefs}
+\subfile{ch11-synthesis}
+
+\end{document}

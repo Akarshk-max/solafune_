@@ -1,0 +1,263 @@
+\chapter{The Architectures You Need to Know}\label{ch:arch}
+
+An MLP treats every input number as unrelated to every other. For images that is wasteful:
+neighbouring pixels are obviously related. This chapter covers the four architectural ideas
+that every paper in Part II builds on.
+
+\section{Convolution: the sliding window}
+A convolution slides a small window (a \emph{kernel}) across the image. At each position it
+computes one weighted blend of the pixels under the window, and writes the result to the
+same position in an output grid.
+
+\begin{equation}
+z_{i,j} = \sum_{u=-1}^{1}\sum_{v=-1}^{1} K_{u,v}\; x_{i+u,\,j+v} \; + \; b
+\end{equation}
+
+\begin{symbols}
+\begin{tabular}{@{}ll@{}}
+$x_{i+u,j+v}$ & the input pixel offset by $(u,v)$ from the current position $(i,j)$ \\
+$K_{u,v}$ & the kernel weights --- here a $3\times3$ window, so 9 knobs \\
+$b$ & one bias knob \\
+$z_{i,j}$ & the output at position $(i,j)$ \\
+$u,v$ & offsets running over the window, here $-1,0,+1$ \\
+\end{tabular}
+\end{symbols}
+
+\begin{plainwords}
+Put a $3\times3$ stencil over a pixel and its 8 neighbours, multiply each by a weight, add
+them up, write the answer. Slide one step. Repeat everywhere. The \emph{same} 9 weights are
+used at every location --- this is called weight sharing, and it is why convolutions are
+efficient: 9 knobs instead of one knob per pixel.
+\end{plainwords}
+
+\begin{worked}
+A kernel that detects a bright spot against dark surroundings:
+$$K = \begin{bmatrix}-1&-1&-1\\-1&\ \ 8&-1\\-1&-1&-1\end{bmatrix}$$
+On a flat region where all 9 pixels equal 5: $8(5) - 8(5) = 0$. Output zero --- nothing
+interesting.
+
+On a bright centre (value 20) surrounded by dark (value 5): $8(20) - 8(5) = 120$. Large
+output --- "found an edge/peak here."
+
+A cloud-top temperature minimum, which is what convective storms look like in infrared, is
+exactly this pattern. Training discovers such kernels by itself.
+\end{worked}
+
+\begin{jargon}
+\textbf{Feature map} --- the output grid of one kernel. A conv layer has many kernels, so it
+outputs many feature maps, stacked as channels. \textbf{Stride} --- how far the window jumps
+each step; stride 2 halves the output size. \textbf{Padding} --- adding a border of zeros so
+the output stays the same size. \textbf{Receptive field} --- how much of the original image
+one output number can "see." One $3\times3$ layer sees $3\times3$; stack two and each output
+sees $5\times5$; stack many and you see the whole scene. This is why depth matters.
+\textbf{Conv2D / Conv3D} --- convolution over 2 dimensions (an image) or 3 (a stack of
+altitude levels, or a video).
+\end{jargon}
+
+\section{Down, then up: the encoder--decoder and the U-Net}
+For rainfall we need an output \emph{the same size as the input} --- a rain value at every
+pixel. The standard design is:
+
+\begin{itemize}[nosep]
+\item \textbf{Encoder}: repeatedly convolve and shrink (e.g. $41\!\to\!20\!\to\!10\!\to\!5$).
+      Shrinking widens the receptive field cheaply, so deep layers see the whole storm
+      system, but fine detail is lost.
+\item \textbf{Decoder}: repeatedly enlarge back up ($5\!\to\!10\!\to\!20\!\to\!41$) until the
+      output matches the input size.
+\end{itemize}
+
+The problem: after squeezing down to $5\times5$, exact positions of sharp rain edges are
+gone. The fix is the \textbf{skip connection} --- copy the high-resolution feature maps from
+the encoder directly across to the matching decoder stage.
+
+\begin{figure}[h]\centering
+\begin{tikzpicture}[node distance=4mm and 7mm]
+\node[data] (in) {input\\\shape{41$\times$41$\times$8}};
+\node[block, right=of in] (e1) {conv\\\shape{41$^2$}};
+\node[block, right=of e1] (e2) {conv $\downarrow$\\\shape{20$^2$}};
+\node[block, right=of e2] (e3) {conv $\downarrow$\\\shape{10$^2$}};
+\node[block, right=of e3] (d2) {up $\uparrow$\\\shape{20$^2$}};
+\node[block, right=of d2] (d1) {up $\uparrow$\\\shape{41$^2$}};
+\node[data, right=of d1] (out) {rain map\\\shape{41$\times$41}};
+\draw[arr] (in)--(e1); \draw[arr] (e1)--(e2); \draw[arr] (e2)--(e3);
+\draw[arr] (e3)--(d2); \draw[arr] (d2)--(d1); \draw[arr] (d1)--(out);
+\draw[arr, dashed, bend left=38] (e2) to node[note, above]{skip} (d2);
+\draw[arr, dashed, bend left=42] (e1) to node[note, above]{skip} (d1);
+\end{tikzpicture}
+\caption{A U-Net. Shrink to understand context, grow back to place detail, and use skip
+connections (dashed) to recover the sharp edges lost on the way down.}
+\end{figure}
+
+\begin{plainwords}
+The encoder answers "what kind of weather is this, broadly?" The decoder answers "so where
+exactly do I draw the rain?" The skips hand the decoder a copy of the sharp original so it
+can place edges precisely. The shape of the diagram --- down then up --- is why it is called
+a U-Net. It is the single most common architecture in this booklet; Oya
+(Chapter~\ref{ch:oya}) uses two of them.
+\end{plainwords}
+
+\section{Attention and Transformers}
+Convolution only looks at neighbours. Sometimes a pixel needs information from far away ---
+a storm's inflow may be hundreds of kilometres off. \emph{Attention} lets every location
+look at every other location and decide what is relevant.
+
+First, the image is chopped into patches, and each patch is flattened into a list of numbers
+called a \textbf{token}.
+
+\begin{jargon}
+\textbf{Token} --- one patch of the image, represented as a list of numbers (say 256 of
+them). A $41\times41$ image cut into $4\times4$ patches gives about 100 tokens.
+\textbf{Embedding} --- the list of numbers representing a token. \textbf{Patchify} --- the
+act of cutting the image into tokens.
+\end{jargon}
+
+Each token produces three vectors via linear layers: a \emph{query} $Q$ ("what am I looking
+for?"), a \emph{key} $K$ ("what do I offer?"), and a \emph{value} $V$ ("what I will hand
+over"). Then:
+
+\begin{equation}
+\mathrm{Attention}(Q,K,V) = \mathrm{Softmax}\!\left(\frac{QK^{\top}}{\sqrt{d}}\right)V
+\end{equation}
+
+\begin{symbols}
+\begin{tabular}{@{}ll@{}}
+$Q$ & queries, one per token \\
+$K$ & keys, one per token \\
+$V$ & values, one per token \\
+$QK^{\top}$ & every query dotted with every key --- a full table of "how relevant is token
+$m$ to token $j$?" \\
+$\sqrt{d}$ & a scaling constant ($d$ = vector length) that stops the numbers exploding \\
+$\mathrm{Softmax}$ & turns each row of relevance scores into weights summing to 1 \\
+final $\times V$ & each token receives a weighted blend of every other token's value \\
+\end{tabular}
+\end{symbols}
+
+\begin{plainwords}
+Every patch broadcasts "here is what I have" and asks "here is what I need." The softmax
+decides who listens to whom, and then each patch collects a custom summary of the whole
+image. Unlike convolution, distance is irrelevant --- a patch can attend to something on the
+far side of the map in one step.
+\end{plainwords}
+
+The catch: with $n$ tokens you compute $n^2$ relevance scores. Double the resolution and the
+cost quadruples. This is precisely the "million-scale token" bottleneck PA-Net complains
+about in Chapter~\ref{ch:panet}, and its DACLA module is a workaround.
+
+\begin{jargon}
+\textbf{Transformer} --- a network built by stacking attention blocks with small MLPs
+between them. \textbf{Vision Transformer (ViT)} --- a Transformer applied to image patches.
+\textbf{SegFormer} --- a Transformer designed for labelling every pixel; the backbone in
+Chapter~\ref{ch:dpsformer}. \textbf{Self-attention} --- tokens attending to each other
+within one image. \textbf{Multi-head} --- running several attentions in parallel with
+different learned projections, then concatenating, so different heads can specialise.
+\end{jargon}
+
+\section{Residual connections}
+Very deep networks train badly, because the correction signal has to survive a long journey
+back through every layer. The fix, used everywhere:
+
+\begin{equation}
+\mathrm{output} = \mathrm{input} + \mathcal F(\mathrm{input})
+\end{equation}
+
+\begin{plainwords}
+Instead of asking a block to produce the answer, ask it to produce the \emph{change} to the
+answer. If the block has nothing useful to add it can output zero and the input passes
+through untouched. This "learn the correction, not the whole thing" idea is the direct
+ancestor of the correction experts in Chapters~\ref{ch:recticast} and \ref{ch:refine} ---
+and of the design we are considering, where a heavy-rain expert corrects a base model rather
+than replacing it.
+\end{plainwords}
+
+\section{Mixture of Experts: the core idea of this booklet}\label{sec:moe}
+
+In an ordinary network, every input passes through the same weights. A Mixture of Experts
+(MoE) instead keeps several sub-networks --- the \emph{experts} --- and a small
+\emph{router} (also called the \emph{gate}) that decides which experts handle which input.
+
+\begin{figure}[h]\centering
+\begin{tikzpicture}[node distance=4mm and 10mm]
+\node[data] (x) {input token $x_j$};
+\node[gate, right=of x] (r) {router};
+\node[expert, above right=5mm and 12mm of r] (e1) {Expert 1};
+\node[expert, right=12mm of r] (e2) {Expert 2};
+\node[expert, below right=5mm and 12mm of r] (e3) {Expert 3};
+\node[block, right=36mm of r] (s) {weighted\\sum};
+\node[data, right=of s] (o) {output $\hat x_j$};
+\draw[arr] (x)--(r);
+\draw[arr] (r)-- node[note,above]{$\pi_1$} (e1);
+\draw[arr] (r)-- node[note,above]{$\pi_2$} (e2);
+\draw[arr] (r)-- node[note,below]{$\pi_3$} (e3);
+\draw[arr] (e1)--(s); \draw[arr] (e2)--(s); \draw[arr] (e3)--(s);
+\draw[arr] (s)--(o);
+\end{tikzpicture}
+\caption{A mixture of experts. The router scores each expert; the outputs are blended by
+those scores. Experts are usually small MLPs.}
+\end{figure}
+
+The general recipe, in three steps.
+
+\textbf{Step 1 --- score the experts.}
+\begin{equation}
+\boldsymbol\pi_j = \mathrm{Softmax}(W_r x_j + b_r)
+\end{equation}
+A single linear layer looks at the token and produces one probability per expert.
+$\pi_{j,e}$ is "how much should expert $e$ handle token $j$?"
+
+\textbf{Step 2 --- pick the best $k$.}
+\begin{equation}
+\hat{\boldsymbol\pi}_j,\ \mathcal S_j = \mathrm{TopK}(\boldsymbol\pi_j,\ k)
+\end{equation}
+Keep only the $k$ highest-scoring experts; $\mathcal S_j$ is the list of their indices.
+Everything else is ignored, so the compute cost stays low no matter how many experts exist.
+
+\begin{jargon}
+\textbf{Sparse MoE} --- only $k$ of $N$ experts run for each token (cheap).
+\textbf{Dense/soft MoE} --- all experts run and are blended (simpler, more expensive; this is
+what Chapter~\ref{ch:kgmoe} does). \textbf{Top-$k$} --- the selection above.
+\textbf{Router collapse} --- the failure where the router learns to always pick the same one
+or two experts, so the rest are wasted. Chapter~\ref{ch:panet} shows the standard cure.
+\end{jargon}
+
+\textbf{Step 3 --- run the chosen experts and blend.}
+\begin{equation}
+\hat x_j = \sum_{m=1}^{k} \tilde\pi_j^{(m)}\; E_{\mathcal S_j^{(m)}}(x_j),
+\qquad
+\tilde\pi_j^{(m)} = \frac{\hat\pi_j^{(m)}}{\sum_{m'=1}^{k}\hat\pi_j^{(m')}}
+\end{equation}
+
+\begin{symbols}
+\begin{tabular}{@{}ll@{}}
+$E_e(\cdot)$ & expert number $e$ --- usually a small MLP \\
+$\mathcal S_j^{(m)}$ & the index of the $m$-th chosen expert for token $j$ \\
+$\hat\pi_j^{(m)}$ & that expert's raw router score \\
+$\tilde\pi_j^{(m)}$ & the score after re-normalising so the kept scores sum to 1 \\
+$\hat x_j$ & the blended output for this token \\
+\end{tabular}
+\end{symbols}
+
+\begin{plainwords}
+Why re-normalise? Suppose the router gives scores $0.5, 0.3, 0.2$ across three experts and
+we keep only the top two. Those two sum to $0.8$, not 1, so the output would be
+systematically shrunk by 20\%. Dividing by $0.8$ restores $0.625$ and $0.375$, which sum to
+1. It is bookkeeping, but omitting it quietly damages the model.
+\end{plainwords}
+
+\begin{worked}
+Router scores for a token: $\pi = [0.5,\ 0.3,\ 0.2]$, and $k=2$.
+
+Top-2 selects experts 1 and 2, with scores $0.5$ and $0.3$.
+
+Re-normalise: $\tilde\pi_1 = 0.5/0.8 = 0.625$, $\tilde\pi_2 = 0.3/0.8 = 0.375$.
+
+If expert 1 predicts 12\,mm/h and expert 2 predicts 4\,mm/h, the output is
+$0.625(12) + 0.375(4) = 7.5 + 1.5 = 9.0$\,mm/h. Expert 3 never ran at all --- that is the
+saving.
+\end{worked}
+
+\begin{keyidea}
+Mixture of Experts = several specialists plus a receptionist who decides who sees each
+patient. The interesting design question, and the subject of this entire booklet, is
+\emph{what the receptionist looks at when deciding} --- rainfall intensity, data source,
+location, or frequency band.
+\end{keyidea}

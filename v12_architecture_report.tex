@@ -1,0 +1,612 @@
+\documentclass[11pt]{article}
+
+% ----------------------------------------------------------------------
+%  v12_mixture -- FULLY EXPANDED Model Architecture Report
+%  Every operator defined from first principles with index-level equations.
+%  Source notebook: v12_mixture.ipynb  (model = UNetV4, cell 12)
+%  Compile:  pdflatex v12_architecture_report.tex   (or upload to Overleaf)
+% ----------------------------------------------------------------------
+
+\usepackage[a4paper,margin=2.3cm]{geometry}
+\usepackage{amsmath,amssymb,amsfonts}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{xcolor}
+\usepackage{listings}
+\usepackage{enumitem}
+\usepackage{mathtools}
+\usepackage[colorlinks=true,linkcolor=blue!55!black,urlcolor=blue!55!black]{hyperref}
+\usepackage{titlesec}
+
+\definecolor{codebg}{gray}{0.96}
+\definecolor{kw}{RGB}{0,90,160}
+\lstset{basicstyle=\ttfamily\small,backgroundcolor=\color{codebg},breaklines=true,
+  columns=fullflexible,frame=single,framesep=4pt,xleftmargin=6pt,keywordstyle=\color{kw}\bfseries}
+
+\titleformat{\section}{\normalfont\Large\bfseries\color{blue!35!black}}{\thesection}{0.6em}{}
+\titleformat{\subsection}{\normalfont\large\bfseries}{\thesubsection}{0.6em}{}
+\titleformat{\subsubsection}{\normalfont\bfseries}{\thesubsubsection}{0.6em}{}
+
+\newcommand{\R}{\mathbb{R}}
+\newcommand{\code}[1]{\texttt{#1}}
+\DeclareMathOperator{\erf}{erf}
+\DeclareMathOperator{\softmax}{softmax}
+\DeclareMathOperator{\softplus}{softplus}
+\DeclareMathOperator*{\Max}{max}
+
+\title{\textbf{v12\_mixture: Fully Expanded Architecture Report}\\[3pt]
+\large Every operator, every equation, from raw pixels to the 41$\times$41 rain field}
+\author{Source: \code{v12\_mixture.ipynb} — model \code{UNetV4} (cell 12)}
+\date{\today}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+\noindent This report assumes \emph{no} prior knowledge of the layers. Part~I defines every
+elementary operation used anywhere in the model as an explicit equation with indices. Part~II
+walks the whole network forward, dimension by dimension, substituting those equations. Part~III
+fully expands one bottleneck attention block including the $144\times144$ attention-score matrix.
+Part~IV expands the loss. Part~V is the bottleneck analysis. Symbols: $B$ = batch size,
+$c=\code{base\_ch}=32$, $\sigma$ = sigmoid, $\odot$ = elementwise product.
+\end{abstract}
+
+\tableofcontents
+\bigskip\hrule
+\bigskip
+
+% ======================================================================
+\part*{PART I — Every operator defined from scratch}
+\addcontentsline{toc}{section}{PART I — Every operator defined from scratch}
+
+\section{Convolution: \code{nn.Conv2d(Cin, Cout, k=3, padding=1)}}
+A 2-D convolution has a weight tensor $W\in\R^{C_\text{out}\times C_\text{in}\times 3\times 3}$
+and a bias $b\in\R^{C_\text{out}}$. First the input $x\in\R^{C_\text{in}\times H\times W}$ is
+\emph{zero-padded} by 1 pixel on every side, giving $\tilde x$ of size $(C_\text{in})\times(H{+}2)\times(W{+}2)$ with
+\[
+\tilde x[c,i,j]=\begin{cases}x[c,\,i-1,\,j-1] & 1\le i\le H,\ 1\le j\le W\\[2pt] 0 & \text{otherwise.}\end{cases}
+\]
+Then, for every output channel $o\in\{0,\dots,C_\text{out}-1\}$ and every output pixel $(i,j)$,
+\[
+\boxed{\;y[o,i,j] \;=\; b[o]\;+\;\sum_{c=0}^{C_\text{in}-1}\ \sum_{u=0}^{2}\ \sum_{v=0}^{2}
+W[o,c,u,v]\,\cdot\,\tilde x[c,\,i+u,\,j+v]\;}
+\]
+Because padding $=1$ and kernel $=3$, the output has the \emph{same} height and width as the input.
+Every output pixel is a weighted sum of a $3\times3\times C_\text{in}$ neighbourhood plus a bias.
+The number of learnable numbers is $C_\text{out}C_\text{in}\cdot 9 + C_\text{out}$.
+
+\section{Batch normalization: \code{nn.BatchNorm2d(C)}}
+Applied per channel. Let $\mathcal{S}=\{(b,i,j)\}$ index all pixels of all images in the batch for a
+fixed channel $c$, with $|\mathcal{S}|=B\cdot H\cdot W$. \textbf{Training} statistics:
+\[
+\mu_c=\frac{1}{|\mathcal{S}|}\sum_{(b,i,j)}x[b,c,i,j],\qquad
+\varsigma_c^2=\frac{1}{|\mathcal{S}|}\sum_{(b,i,j)}\bigl(x[b,c,i,j]-\mu_c\bigr)^2 .
+\]
+Normalize, then apply a learnable scale $\gamma_c$ and shift $\beta_c$ (with $\epsilon=10^{-5}$):
+\[
+\boxed{\;\hat x[b,c,i,j]=\frac{x[b,c,i,j]-\mu_c}{\sqrt{\varsigma_c^2+\epsilon}},\qquad
+y[b,c,i,j]=\gamma_c\,\hat x[b,c,i,j]+\beta_c\;}
+\]
+Running averages are kept for inference (momentum $0.1$):
+$\ \mu_c^{\text{run}}\!\leftarrow\!0.9\,\mu_c^{\text{run}}+0.1\,\mu_c$, likewise for $\varsigma_c^2$.
+At \textbf{eval} time $\mu_c,\varsigma_c^2$ are replaced by these running values.
+
+\section{GELU activation: \code{nn.GELU()}}
+The Gaussian Error Linear Unit, exact (default) form, applied elementwise:
+\[
+\boxed{\;\operatorname{GELU}(x)=x\,\Phi(x)=\frac{x}{2}\Bigl(1+\erf\!\bigl(\tfrac{x}{\sqrt2}\bigr)\Bigr)\;}
+\qquad \erf(z)=\frac{2}{\sqrt\pi}\int_0^z e^{-t^2}\,dt .
+\]
+$\Phi$ is the standard-normal CDF. It is a smooth gate: $\approx 0$ for very negative $x$,
+$\approx x$ for large positive $x$.
+
+\section{Spatial dropout: \code{nn.Dropout2d(p)}, $p=0.1$}
+During \textbf{training}, draw one Bernoulli mask value $r_c\sim\text{Bernoulli}(1-p)$ \emph{per
+channel} $c$ (a whole feature map is kept or dropped together), and rescale so the expectation is
+unchanged:
+\[
+\boxed{\;y[b,c,i,j]=\frac{r_c}{1-p}\,x[b,c,i,j],\qquad r_c\in\{0,1\},\ \Pr[r_c=1]=1-p\;}
+\]
+At \textbf{eval} time it is the identity $y=x$.
+
+\section{Max pooling: \code{nn.MaxPool2d(2)}}
+Non-overlapping $2\times2$ windows, stride $2$; halves $H$ and $W$:
+\[
+\boxed{\;y[c,i,j]=\Max_{0\le u,v\le 1}\ x[c,\,2i+u,\,2j+v]\;}\qquad
+i\in\{0,\dots,\tfrac H2-1\},\ j\in\{0,\dots,\tfrac W2-1\}.
+\]
+
+\section{Transposed convolution (learned upsample): \code{nn.ConvTranspose2d(Cin,Cout,k=2,s=2)}}
+Weight $W\in\R^{C_\text{in}\times C_\text{out}\times 2\times 2}$, bias $b\in\R^{C_\text{out}}$. With
+kernel $=$ stride $=2$ the output windows do not overlap, so it exactly \emph{doubles} the
+resolution. Each input pixel $(i,j)$ paints a $2\times2$ patch of the output:
+\[
+\boxed{\;y[o,\,2i+p,\,2j+q]=b[o]+\sum_{c=0}^{C_\text{in}-1}W[c,o,p,q]\,x[c,i,j]\;}\qquad p,q\in\{0,1\}.
+\]
+Output size $(C_\text{out})\times(2H)\times(2W)$.
+
+\section{Fully-connected layer: \code{nn.Linear(D\_in, D\_out)}}
+Weight $W\in\R^{D_\text{out}\times D_\text{in}}$, bias $b\in\R^{D_\text{out}}$. For an input vector
+$x\in\R^{D_\text{in}}$:
+\[
+\boxed{\;y_k=b_k+\sum_{m=0}^{D_\text{in}-1}W_{k,m}\,x_m,\qquad y=Wx+b\;}
+\]
+Applied independently to each token/pixel vector when the input has extra leading dimensions.
+
+\section{Embedding lookup: \code{nn.Embedding(3, 16)}}
+A table $E\in\R^{3\times16}$ (3 satellites). Given an integer id $s\in\{0,1,2\}$ it returns row $s$:
+\[
+\boxed{\;\operatorname{Embed}(s)=E[s,:]\in\R^{16}\;}
+\]
+No arithmetic — a pure gather. The 48 numbers ($3\times16$) are learned.
+
+\section{Layer normalization: \code{nn.LayerNorm(D)}}
+Normalizes each token vector over its $D$ feature dimensions (\emph{not} across tokens). For a token
+$x\in\R^{D}$, with $\epsilon=10^{-5}$:
+\[
+\mu=\frac1D\sum_{m=0}^{D-1}x_m,\qquad
+\varsigma^2=\frac1D\sum_{m=0}^{D-1}(x_m-\mu)^2,
+\]
+\[
+\boxed{\;y_m=\gamma_m\,\frac{x_m-\mu}{\sqrt{\varsigma^2+\epsilon}}+\beta_m\;}\qquad \gamma,\beta\in\R^{D}\ \text{learned}.
+\]
+
+\section{Softmax}
+Turns a score vector $z\in\R^{N}$ into a probability distribution (non-negative, sums to 1):
+\[
+\boxed{\;\softmax(z)_a=\frac{e^{z_a}}{\displaystyle\sum_{b=0}^{N-1}e^{z_b}}\;}
+\]
+Applied row-wise to a score matrix in attention.
+
+\section{Scaled dot-product attention (single head)}
+Given query, key, value matrices $Q,K,V\in\R^{N\times d_k}$ ($N$ tokens, $d_k$ features/head):
+\begin{enumerate}[leftmargin=1.5em,itemsep=1pt]
+\item \textbf{Score matrix} (all pairs of tokens), $S\in\R^{N\times N}$:
+\[
+\boxed{\;S_{ab}=\frac{Q_a\cdot K_b}{\sqrt{d_k}}=\frac{1}{\sqrt{d_k}}\sum_{m=0}^{d_k-1}Q_{a,m}K_{b,m}\;}
+\]
+Entry $S_{ab}$ measures how much token $a$ (query) matches token $b$ (key). Division by
+$\sqrt{d_k}$ keeps the variance $\approx1$ so softmax gradients don't vanish.
+\item \textbf{Attention weights} $A=\softmax_{\text{row}}(S)\in\R^{N\times N}$:
+\[
+A_{ab}=\frac{e^{S_{ab}}}{\sum_{b'}e^{S_{ab'}}},\qquad \sum_{b}A_{ab}=1\ \forall a.
+\]
+\item \textbf{Weighted value sum} — output for token $a$:
+\[
+\boxed{\;O_a=\sum_{b=0}^{N-1}A_{ab}\,V_b\ \in\R^{d_k}\;}
+\]
+\end{enumerate}
+(In training, dropout $p{=}0.1$ is applied to $A$ before step 3.)
+
+\section{Multi-head attention: \code{nn.MultiheadAttention(D, heads=4)}}
+Input token matrix $X\in\R^{N\times D}$, $D=256$, $H=4$ heads, head size $d_k=D/H=64$.
+\begin{enumerate}[leftmargin=1.5em,itemsep=2pt]
+\item \textbf{Linear projections} (self-attention: queries, keys, values all come from $X$). With
+$W_Q,W_K,W_V\in\R^{D\times D}$ and biases $b_Q,b_K,b_V\in\R^{D}$:
+\[
+Q=XW_Q^{\!\top}+b_Q,\qquad K=XW_K^{\!\top}+b_K,\qquad V=XW_V^{\!\top}+b_V\ \in\R^{N\times D}.
+\]
+\item \textbf{Split into heads}: reshape each of $Q,K,V$ from $\R^{N\times256}$ into $H{=}4$ blocks
+$Q^{(h)},K^{(h)},V^{(h)}\in\R^{N\times64}$, $h=0,\dots,3$ (columns $64h$ to $64h{+}63$).
+\item \textbf{Per-head attention} using Section 11:
+\[
+S^{(h)}_{ab}=\frac{Q^{(h)}_a\cdot K^{(h)}_b}{\sqrt{64}},\quad
+A^{(h)}=\softmax_{\text{row}}(S^{(h)}),\quad
+O^{(h)}_a=\sum_{b}A^{(h)}_{ab}V^{(h)}_b .
+\]
+\item \textbf{Concatenate heads} back to width $D$: $O_a=\bigl[O^{(0)}_a\Vert O^{(1)}_a\Vert O^{(2)}_a\Vert O^{(3)}_a\bigr]\in\R^{256}$.
+\item \textbf{Output projection} with $W_O\in\R^{D\times D}$, $b_O\in\R^{D}$:
+\[
+\boxed{\;\text{MHA}(X)_a=W_O\,O_a+b_O\ \in\R^{256}\;}
+\]
+\end{enumerate}
+Parameter count: $3D^2$ (in-projection) $+\,3D$ $+\,D^2$ (out) $+\,D
+= 4(256)^2+4(256)=262\,144+1\,024=263\,168$.
+
+\section{Sigmoid and Softplus}
+\[
+\boxed{\;\sigma(x)=\frac{1}{1+e^{-x}}\in(0,1)\;}\qquad\qquad
+\boxed{\;\softplus(x)=\ln\!\bigl(1+e^{x}\bigr)\ge 0\;}
+\]
+$\sigma$ maps a logit to a probability; $\softplus$ maps a real to a non-negative number (a smooth
+ReLU). PyTorch computes $\softplus$ linearly ($=x$) once $x>20$ for numerical safety.
+
+\section{$\log1p$ and $\text{expm1}$ (the rain warp and its inverse)}
+\[
+\boxed{\;\log1p(y)=\ln(1+y)\;}\qquad\qquad
+\boxed{\;\text{expm1}(z)=e^{z}-1\;}
+\]
+Exact inverses: $\text{expm1}(\log1p(y))=y$. Training happens in the compressed $\log1p$ space;
+inference undoes it with $\text{expm1}$.
+
+\section{Adaptive average pooling: \code{F.adaptive\_avg\_pool2d($\cdot$, (41,41))}}
+Maps a $96\times96$ map to $41\times41$ by averaging over non-uniform, slightly overlapping input
+windows. For output row $i\in\{0,\dots,40\}$ the input row span is
+\[
+r_0(i)=\Bigl\lfloor \tfrac{i\cdot 96}{41}\Bigr\rfloor,\qquad
+r_1(i)=\Bigl\lceil \tfrac{(i+1)\cdot 96}{41}\Bigr\rceil,
+\]
+and similarly $c_0(j),c_1(j)$ for columns. Then
+\[
+\boxed{\;y[c,i,j]=\frac{1}{(r_1-r_0)(c_1-c_0)}\sum_{a=r_0}^{r_1-1}\ \sum_{b=c_0}^{c_1-1}x[c,a,b]\;}
+\]
+
+\section{Bilinear resize: \code{F.interpolate(mode="bilinear")}}
+Used to bring native-resolution channels to $96\times96$. Each output pixel maps to a fractional
+source coordinate $(a,b)$ (with \code{align\_corners=False}: $a=(i+0.5)\tfrac{H_\text{in}}{96}-0.5$),
+and its value is the bilinear blend of the four surrounding source pixels with
+$\alpha=a-\lfloor a\rfloor$, $\beta=b-\lfloor b\rfloor$:
+\[
+\boxed{\;y[i,j]=(1-\alpha)(1-\beta)x_{00}+(1-\alpha)\beta\,x_{01}+\alpha(1-\beta)x_{10}+\alpha\beta\,x_{11}\;}
+\]
+where $x_{00}=x[\lfloor a\rfloor,\lfloor b\rfloor]$, etc.
+
+\section{Binary cross-entropy with logits: \code{F.binary\_cross\_entropy\_with\_logits}}
+For a logit $z$ and target $t\in\{0,1\}$, with $p=\sigma(z)$:
+\[
+\boxed{\;\text{BCE}(z,t)=-\bigl[t\ln p+(1-t)\ln(1-p)\bigr]=\max(z,0)-z\,t+\ln\!\bigl(1+e^{-|z|}\bigr)\;}
+\]
+The right-hand form is the numerically stable version PyTorch actually evaluates.
+
+% ======================================================================
+\part*{PART II — The network, expanded end to end}
+\addcontentsline{toc}{section}{PART II — The network, expanded end to end}
+
+\section{Configuration used everywhere}
+\begin{center}\small
+\renewcommand{\arraystretch}{1.1}
+\begin{tabular}{@{}llllll@{}}
+\toprule
+\code{img\_size}=96 & \code{tgt\_size}=41 & \code{in\_ch}=31 & \code{base\_ch}=$c$=32 & \code{dropout}=$p$=0.1 &\\
+\code{use\_attention}=True & \code{attn\_depth}=2 & \code{attn\_heads}=4 & \code{heavy\_thr}=5.0 & \code{drizzle}=0.05 &\\
+\code{w\_bce}=0.3 & \code{w\_bce2}=0.3 & \code{w\_band}=0.2 & \code{mse\_beta}=0 & \code{mse\_wcap}=40 &\\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\section{Input tensor construction (raw bands $\rightarrow$ 31 channels)}
+\subsection{Read 7 bands by wavelength}
+Order after read: $(\text{window}_{10.4},\text{split}_{12.3},\text{wv}_{7.3},\text{midir}_{3.9},
+\text{ir85}_{8.5},\text{wv62}_{6.2},\text{co2}_{13.3})$, one $(7,H,W)$ tensor per time frame
+($H,W$ native). NaN/$\pm\infty\to0$; frame dropped if $\mathrm{std}<10^{-6}$.
+
+\subsection{Engineer 10 channels (per frame)}
+The four derived channels are simple pixelwise arithmetic on the raw bands:
+\begin{align}
+\text{sw\_ratio}  &= \dfrac{\text{split}}{\text{window}+1.0} && \text{(division; }+1\text{ avoids }/0)\\[3pt]
+\text{ir85\_diff} &= \text{ir85} - \text{window} && (8.5-10.4\ \mu\text{m subtraction})\\
+\text{updraft}    &= \text{midir} - \text{window} && (3.9-10.4\ \mu\text{m subtraction})\\
+\text{height}     &= \text{window} - \text{co2} && (10.4-13.3\ \mu\text{m subtraction})
+\end{align}
+Stacked with the raw four ($\text{window},\text{split},\text{wv},\text{midir}$) plus
+$\text{wv62},\text{co2}$ into 10 channels.
+
+\subsection{Rankgauss normalization (per satellite, per channel $j$)}
+From a training histogram, form the empirical CDF then map through the inverse-normal:
+\begin{align}
+c &= \operatorname{cumsum}(\text{hist}_j), &
+\text{cdf} &= \operatorname{clip}\!\Bigl(\tfrac{c}{c[-1]},\ \varepsilon,\ 1-\varepsilon\Bigr), &
+\text{lut}_j &= \Phi^{-1}(\text{cdf}).
+\end{align}
+A value $x$ is normalized by piecewise-linear interpolation into that table:
+$\ \operatorname{norm}(x)=\operatorname{interp}(x,\ \text{MIDS}_j,\ \text{lut}_j)$. Result: each
+channel's marginal $\approx\mathcal N(0,1)$. Each 10-channel frame is then bilinearly resized to
+$96\times96$ (Section 17).
+
+\subsection{Temporal-difference channel and final concat}
+\[
+\text{tdiff}=\text{frame}_{-1}.\text{window}-\text{frame}_{0}.\text{window}\quad(\text{normalized with the tdiff LUT, resized to }96^2).
+\]
+Concatenate 3 frames of 10 channels plus tdiff:
+\[
+\boxed{\;x=[\,f_0(10)\ \Vert\ f_1(10)\ \Vert\ f_2(10)\ \Vert\ \text{tdiff}(1)\,]\in\R^{31\times96\times96}\;}
+\]
+
+\subsection{Target, mask, augmentation, satellite id}
+\begin{align}
+y &= \operatorname{clip}(\text{GPM-IMERG}_{41\times41},0,\infty)\ [\text{mm/hr}], &
+\text{mask}&=\mathbb 1[\text{finite}(y)\wedge y\ge0].
+\end{align}
+Train augmentation (joint on $x,y,\text{mask}$): H-flip $p{=}0.5$, V-flip $p{=}0.5$,
+\code{rot90} by $k\sim\mathcal U\{0,1,2,3\}$. Satellite id
+$s=\{\text{himawari}{:}0,\text{goes}{:}1,\text{meteosat}{:}2\}$.
+
+\section{ConvBlock — fully written out}
+\code{ConvBlock}$(C_\text{in},C_\text{out})$ is this exact chain (using Sections 1–4), size-preserving:
+\begin{align}
+z_1 &= \operatorname{Conv2d}_{C_\text{in}\to C_\text{out}}(x) && \text{[Sec.\,1 sum]}\\
+z_2 &= \operatorname{BatchNorm2d}(z_1) && \text{[Sec.\,2]}\\
+z_3 &= \operatorname{GELU}(z_2)=\tfrac{z_2}{2}\bigl(1+\erf(z_2/\sqrt2)\bigr) && \text{[Sec.\,3]}\\
+z_4 &= \operatorname{Dropout2d}_{p}(z_3) && \text{[Sec.\,4]}\\
+z_5 &= \operatorname{Conv2d}_{C_\text{out}\to C_\text{out}}(z_4) && \text{[Sec.\,1]}\\
+z_6 &= \operatorname{BatchNorm2d}(z_5) && \text{[Sec.\,2]}\\
+\text{ConvBlock}(x) &= \operatorname{GELU}(z_6). && \text{[Sec.\,3]}
+\end{align}
+
+\section{Encoder (contracting path)}
+Applying \code{ConvBlock} and \code{MaxPool2d} (Section 5):
+\begin{align}
+s_1 &= \text{ConvBlock}_{31\to32}(x)              & &\in\R^{B\times 32\times96\times96}\\
+s_2 &= \text{ConvBlock}_{32\to64}(\operatorname{MaxPool2d}(s_1)) & &\in\R^{B\times 64\times48\times48}\\
+s_3 &= \text{ConvBlock}_{64\to128}(\operatorname{MaxPool2d}(s_2)) & &\in\R^{B\times128\times24\times24}\\
+b   &= \text{ConvBlock}_{128\to256}(\operatorname{MaxPool2d}(s_3)) & &\in\R^{B\times256\times12\times12}
+\end{align}
+$s_1,s_2,s_3$ are saved for the decoder skip connections. $b$ is the bottleneck feature map,
+$256$ channels on a $12\times12$ grid.
+
+\section{Satellite conditioning at the bottleneck}
+Look up the embedding (Section 8), project to 256 (Section 7), and \emph{broadcast-add} the same
+vector to all $12\times12=144$ spatial cells:
+\begin{align}
+e &= \operatorname{Embed}(s)\in\R^{16}, &
+v &= W_{\text{sat}}\,e+b_{\text{sat}}\in\R^{256}\ \ (W_{\text{sat}}\in\R^{256\times16}),
+\end{align}
+\[
+\boxed{\;b[o,i,j]\ \leftarrow\ b[o,i,j]+v[o]\qquad \forall\, i,j\in\{0,\dots,11\}\;}
+\]
+Note $v$ has \emph{no} spatial index — it is a per-channel additive constant across the whole grid.
+
+\section{Reshape to tokens for attention}
+The bottleneck map $b\in\R^{B\times256\times12\times12}$ is flattened spatially into a token
+sequence and a learned position vector is added:
+\begin{align}
+X_{n} &= b[:,\,i,j]\quad\text{where } n=12\,i+j,\ \ n=0,\dots,143, & X&\in\R^{B\times144\times256}\\
+X &\leftarrow X + \text{pos}, & \text{pos}&\in\R^{1\times144\times256}\ (\text{learned, trunc-normal }0.02)
+\end{align}
+So we now have $N=144$ tokens, each a $256$-vector. This $X$ is fed to the attention blocks.
+
+% ======================================================================
+\part*{PART III — One attention block, fully expanded}
+\addcontentsline{toc}{section}{PART III — One attention block, fully expanded}
+
+\section{\code{AttnBlock} — the two residual sub-layers}
+An \code{AttnBlock} transforms tokens $X\in\R^{144\times256}$ (dropping the batch index) via a
+pre-norm attention sub-layer and a pre-norm MLP sub-layer:
+\begin{align}
+\text{(a)}\quad & \tilde X = \operatorname{LayerNorm}_1(X) && \text{[Sec.\,9, per token over 256 dims]}\\
+\text{(b)}\quad & X' = X + \operatorname{MHA}(\tilde X) && \text{residual add}\\
+\text{(c)}\quad & \bar X = \operatorname{LayerNorm}_2(X') && \text{[Sec.\,9]}\\
+\text{(d)}\quad & X'' = X' + \operatorname{MLP}(\bar X) && \text{residual add}
+\end{align}
+$X''$ is the block output. The two residual ``$+$'' operations are the skip paths that let the
+block learn a \emph{correction} to $X$ rather than replace it.
+
+\subsection{Step (a): LayerNorm on every token}
+For each token $n$ and its $256$ features, with $\mu_n,\varsigma_n^2$ the mean/variance over those
+256 numbers:
+\[
+\tilde X_{n,m}=\gamma_m\,\frac{X_{n,m}-\mu_n}{\sqrt{\varsigma_n^2+10^{-5}}}+\beta_m,\qquad m=0,\dots,255.
+\]
+
+\subsection{Step (b): the multi-head attention, number by number}
+\textbf{(b.1) Project} $\tilde X$ to Q, K, V, each $\R^{144\times256}$ (Section 12):
+\[
+Q=\tilde X W_Q^{\!\top}+b_Q,\quad K=\tilde X W_K^{\!\top}+b_K,\quad V=\tilde X W_V^{\!\top}+b_V .
+\]
+\textbf{(b.2) Split} into $H=4$ heads of width $d_k=64$: $Q^{(h)},K^{(h)},V^{(h)}\in\R^{144\times64}$.
+
+\textbf{(b.3) Score matrix} per head — this is the ``attention-score table'', a full
+$144\times144$ matrix comparing every token to every token:
+\[
+S^{(h)}=\frac{Q^{(h)}\,(K^{(h)})^{\!\top}}{\sqrt{64}}\in\R^{144\times144},\qquad
+S^{(h)}_{ab}=\frac{1}{8}\sum_{m=0}^{63}Q^{(h)}_{a,m}K^{(h)}_{b,m}
+\]
+(note $\sqrt{d_k}=\sqrt{64}=8$). Explicitly the table is
+\[
+S^{(h)}=
+\begin{pmatrix}
+S_{0,0} & S_{0,1} & \cdots & S_{0,143}\\
+S_{1,0} & S_{1,1} & \cdots & S_{1,143}\\
+\vdots & \vdots & \ddots & \vdots\\
+S_{143,0} & S_{143,1} & \cdots & S_{143,143}
+\end{pmatrix},\qquad
+\text{row }a=\text{how token }a\text{ attends to all others.}
+\]
+\textbf{(b.4) Softmax each row} to get attention weights $A^{(h)}\in\R^{144\times144}$ (Section 10):
+\[
+A^{(h)}_{ab}=\frac{e^{\,S^{(h)}_{ab}}}{\displaystyle\sum_{b'=0}^{143}e^{\,S^{(h)}_{ab'}}},
+\qquad \sum_{b=0}^{143}A^{(h)}_{ab}=1 .
+\]
+(During training, dropout $p{=}0.1$ zeros some $A^{(h)}_{ab}$ and rescales by $1/0.9$.)
+
+\textbf{(b.5) Weighted sum of values} — each output token is a convex combination of all value
+vectors:
+\[
+O^{(h)}_a=\sum_{b=0}^{143}A^{(h)}_{ab}\,V^{(h)}_b\in\R^{64}.
+\]
+\textbf{(b.6) Concatenate the 4 heads} and project out (Section 12):
+\[
+O_a=\bigl[O^{(0)}_a\Vert O^{(1)}_a\Vert O^{(2)}_a\Vert O^{(3)}_a\bigr]\in\R^{256},\qquad
+\operatorname{MHA}(\tilde X)_a=W_O\,O_a+b_O .
+\]
+\textbf{(b.7) Residual}: $X'_a=X_a+\operatorname{MHA}(\tilde X)_a$.
+
+\subsection{Step (c)–(d): the MLP sub-layer, written out}
+LayerNorm again, then a 2-layer perceptron that expands $256\to512\to256$ with a GELU in between
+(weights $W_1\in\R^{512\times256}$, $W_2\in\R^{256\times512}$):
+\begin{align}
+\bar X_n &= \operatorname{LayerNorm}_2(X'_n),\\
+g_n &= \operatorname{GELU}(W_1\bar X_n+b_1)\in\R^{512}, && \text{expand + activate}\\
+g_n &\leftarrow \operatorname{Dropout}_p(g_n), &&\\
+\operatorname{MLP}(\bar X)_n &= W_2 g_n+b_2\in\R^{256}, && \text{project back}\\
+X''_n &= X'_n+\operatorname{MLP}(\bar X)_n. && \text{residual}
+\end{align}
+
+\subsection{Parameters in one \code{AttnBlock}}
+\[
+\underbrace{263\,168}_{\text{MHA (Sec.\,12)}}+\underbrace{256\cdot512+512}_{W_1=131\,584}
++\underbrace{512\cdot256+256}_{W_2=131\,328}+\underbrace{2\cdot256}_{\text{LN}_1}+\underbrace{2\cdot256}_{\text{LN}_2}
+= 527\,104 .
+\]
+
+\section{\code{BottleneckAttention} = pos-add + \code{depth}=2 AttnBlocks, then un-flatten}
+\begin{align}
+X &= \operatorname{flatten}(b)+\text{pos} && (\text{Sec.\,25}),\\
+X &\leftarrow \text{AttnBlock}_2\bigl(\text{AttnBlock}_1(X)\bigr) && (\text{two blocks in sequence}),\\
+b &\leftarrow \operatorname{reshape}\bigl(X^{\!\top}\bigr)\in\R^{B\times256\times12\times12} && (\text{tokens }\to\text{ grid}).
+\end{align}
+Total attention parameters: $2\times527\,104 + \underbrace{144\cdot256}_{\text{pos}=36\,864}=1\,091\,072$.
+This block is where every one of the 144 spatial cells can exchange information with every other cell.
+
+\section{Decoder (expanding path with skip concatenation)}
+Each stage: transpose-conv upsample (Section 6), concatenate the matching encoder skip along the
+channel axis, then a \code{ConvBlock}. ``$\Vert$'' stacks channels.
+\begin{align}
+u_3&=\operatorname{ConvT}_{256\to128}(b)\in\R^{128\times24\times24}, &
+d&=\text{ConvBlock}_{256\to128}\bigl([u_3\Vert s_3]\bigr)\in\R^{128\times24\times24}\\
+u_2&=\operatorname{ConvT}_{128\to64}(d)\in\R^{64\times48\times48}, &
+d&=\text{ConvBlock}_{128\to64}\bigl([u_2\Vert s_2]\bigr)\in\R^{64\times48\times48}\\
+u_1&=\operatorname{ConvT}_{64\to32}(d)\in\R^{32\times96\times96}, &
+d&=\text{ConvBlock}_{64\to32}\bigl([u_1\Vert s_1]\bigr)\in\R^{32\times96\times96}
+\end{align}
+The concatenation is why each \code{dec} block's input channel count is double its output
+($128{+}128{=}256$, $64{+}64{=}128$, $32{+}32{=}64$). Final feature $d\in\R^{B\times32\times96\times96}$.
+
+\section{The four output heads}
+Each head is the identical chain \code{Conv2d(32$\to$16,k=3,pad=1) $\to$ GELU $\to$ Conv2d(16$\to$1,k=1)},
+producing one channel at $96\times96$ (the $1\times1$ conv is a per-pixel linear map over 16 features):
+\begin{align}
+\text{logits} &= \text{head}_{\text{prob}}(d) && \text{rung-1 gate: logit of }P(y>0.1)\\
+\text{logits5}&= \text{head}_{\text{prob5}}(d) && \text{rung-2 gate: logit of }P(y>5);\ \text{final-conv bias init}=-4.0\\
+\text{int1}   &= \text{head}_{\text{int1}}(d) && \text{light-band mean, pre-activation}\\
+\text{int2}   &= \text{head}_{\text{int2}}(d) && \text{heavy-band mean, pre-activation}
+\end{align}
+Why the $-4.0$ bias: $\sigma(-4)=\tfrac{1}{1+e^{4}}\approx0.018$, matching the $\sim1.8\%$ base rate
+of $y>5$, so at initialization the mixture does not pour heavy-rain water everywhere.
+
+\section{The two-component mixture — every operation}
+Using sigmoid and softplus (Section 13):
+\begin{align}
+p_1 &= \sigma(\text{logits})=\frac{1}{1+e^{-\text{logits}}} && =P(y>0.1)\\
+p_2 &= \min\!\bigl(\sigma(\text{logits5}),\ p_1\bigr) && =P(y>5),\ \text{clamped so }p_2\le p_1\\
+m_1 &= \softplus(\text{int1})=\ln(1+e^{\text{int1}}) && \ge 0,\ \text{light-band mean in }\log1p\text{ space}\\
+m_2 &= \softplus(\text{int2})=\ln(1+e^{\text{int2}}) && \ge 0,\ \text{heavy-band mean in }\log1p\text{ space}
+\end{align}
+The prediction is the expected $\log1p(\text{rain})$ under a three-band model
+(dry / light / heavy), which reduces to:
+\[
+\boxed{\;\text{pred\_log}=(p_1-p_2)\,m_1+p_2\,m_2\;}
+\]
+Breakdown of the mass:
+\[
+\underbrace{(1-p_1)}_{\text{dry, contributes }0}\ +\ \underbrace{(p_1-p_2)}_{\substack{\text{light}\\0.1<y\le5}}\!\cdot m_1\ +\ \underbrace{p_2}_{\substack{\text{heavy}\\y>5}}\!\cdot m_2 .
+\]
+Every term is $\ge0$, so $\text{pred\_log}\ge0$ always. The $\min(\cdot)$ enforces the physical
+nesting $P(y>5)\le P(y>0.1)$.
+
+\section{Downsample outputs to 41$\times$41 and postprocess}
+All five maps are average-pooled from $96\times96$ to $41\times41$ (Section 15):
+\[
+\text{pred\_log},\ \text{logits},\ \text{logits5},\ m_1,\ m_2\ \xrightarrow{\ \text{adaptiveAvgPool}(41,41)\ }\ \R^{B\times1\times41\times41}.
+\]
+Inference converts the log-space prediction back to mm/hr and applies a drizzle floor:
+\begin{align}
+\text{rain} &= \max\!\bigl(\text{expm1}(\text{pred\_log}),\ 0\bigr)=\max(e^{\text{pred\_log}}-1,\,0),\\
+\text{rain} &\leftarrow \begin{cases}0,& \text{rain}<0.05\ \text{mm/hr}\\ \text{rain},&\text{otherwise.}\end{cases}
+\end{align}
+
+% ======================================================================
+\part*{PART IV — The loss, expanded}
+\addcontentsline{toc}{section}{PART IV — The loss, expanded}
+
+\section{Targets derived from the label}
+\[
+t=\log1p(y)=\ln(1+y),\qquad \text{wet}=\mathbb 1[y>0.1],\qquad \text{heavy}=\mathbb 1[y>5.0].
+\]
+
+\section{Term 1 — mixture regression (weighted log-MSE)}
+\begin{align}
+\omega &= \bigl(1+\operatorname{clip}(y,\max{=}40)\bigr)^{\beta},\quad \beta=0\ \Rightarrow\ \omega\equiv1,\\
+W &= \sum_{\text{pixels}}\omega\odot\text{mask},\\
+\ell_\text{mse} &= \frac{1}{W}\sum_{\text{pixels}}(\text{pred\_log}-t)^2\,\omega\,\text{mask}.
+\end{align}
+With $\beta=0$ it is a plain mask-averaged squared error between the predicted and true $\log1p$.
+
+\section{Term 2 — rung-1 wet/dry gate (BCE)}
+Using Section 18 (\code{focal=False} in this run):
+\[
+\ell_\text{bce}=\frac{\sum_{\text{pixels}}\text{BCE}(\text{logits},\text{wet})\odot\text{mask}}{\sum_{\text{pixels}}\text{mask}} .
+\]
+(The unused focal form multiplies each pixel by $\alpha_t(1-p_t)^{\gamma}$ with
+$p_t=p\,\text{wet}+(1-p)(1-\text{wet})$ and $\alpha_t=\alpha\,\text{wet}+(1-\alpha)(1-\text{wet})$,
+$\alpha{=}0.75,\gamma{=}2$; $\alpha{=}0.5,\gamma{=}0$ recovers plain BCE.)
+
+\section{Term 3 — rung-2 heavy gate (BCE, unweighted on purpose)}
+\[
+\ell_\text{bce5}=\frac{\sum_{\text{pixels}}\text{BCE}(\text{logits5},\text{heavy})\odot\text{mask}}{\sum_{\text{pixels}}\text{mask}} .
+\]
+Deliberately \emph{not} class-reweighted: the mixture needs a calibrated $P(y>5)$, not inflated recall.
+
+\section{Term 4 — band-conditional intensities}
+Each mean head is graded only where its band is true:
+\begin{align}
+b_1 &= \text{mask}\odot\text{wet}\odot(1-\text{heavy}) && (0.1<y\le5),\\
+b_2 &= \text{mask}\odot\text{heavy} && (y>5),\\
+\ell_\text{band} &= \frac{\sum (m_1-t)^2\,b_1}{\sum b_1}\ +\ \frac{\sum (m_2-t)^2\,b_2}{\sum b_2} .
+\end{align}
+
+\section{Total loss}
+\[
+\boxed{\;\mathcal L=\ell_\text{mse}+0.3\,\ell_\text{bce}+0.3\,\ell_\text{bce5}+0.2\,\ell_\text{band}\;}
+\]
+
+\subsection{Optional neighborhood side-terms ($\lambda$ default 0; set by calibration)}
+Box smoother $S_n(x)=\operatorname{avgpool}(x,n,\text{stride}{=}1,\text{pad}{=}\lfloor n/2\rfloor)$, scales $n\in\{3,7\}$:
+\begin{align}
+\hat p&=S_n(\text{prob}\odot\text{mask}),\ \ \bar p=S_n(\text{wet}\odot\text{mask}), &
+\ell_\text{fss}&=\frac{\sum(\hat p-\bar p)^2}{\sum(\hat p^2+\bar p^2)+10^{-6}} && \text{(gate FSS)}\\
+w&=\mathbb 1[S_n(\text{mask})>0], &
+\ell_\text{nbh}&=\frac{\sum\bigl(S_n(\text{pred\_log}\,\text{mask})-S_n(t\,\text{mask})\bigr)^2 w}{\sum w} && \text{(mean-pool)}\\
+&&
+\ell_\text{max}&=\operatorname{mean}\!\Bigl(\bigl(\operatorname{maxpool}_n(\text{pred\_log}\,\text{mask})-\operatorname{maxpool}_n(t\,\text{mask})\bigr)^2\Bigr) && \text{(max-pool)}
+\end{align}
+Added as $\mathcal L\mathrel{+}=\lambda_\text{fss}\sum_n\ell_\text{fss}+\lambda_\text{nbh}\sum_n(\ell_\text{nbh}+\ell_\text{max})$.
+Optional Fourier arm (off): $\ell_\text{fal}=\operatorname{mean}\bigl(|\mathcal F(\text{pred\_log}\,\text{mask})|-|\mathcal F(t\,\text{mask})|\bigr)^2$.
+
+\subsection{Gradient-norm $\lambda$ calibration (end of epoch 1)}
+Over 3 batches (fp32) measure the full-parameter gradient $L_2$ norms
+$\lVert g_\text{anchor}\rVert,\lVert g_\text{fss}\rVert,\lVert g_\text{nbh}\rVert$, then
+\[
+\lambda_\text{fss}=0.15\,\frac{\lVert g_\text{anchor}\rVert}{\lVert g_\text{fss}\rVert},\qquad
+\lambda_\text{nbh}=0.15\,\frac{\lVert g_\text{anchor}\rVert}{\lVert g_\text{nbh}\rVert}.
+\]
+
+% ======================================================================
+\part*{PART V — Bottleneck analysis (target for improvement)}
+\addcontentsline{toc}{section}{PART V — Bottleneck analysis}
+
+\section{What the bottleneck is, precisely}
+Every operation at the $12\times12$ grid: (i) \code{ConvBlock}$_{128\to256}$, (ii) the additive
+satellite bias, (iii) \code{BottleneckAttention} = pos-embedding $+$ two \code{AttnBlock}s.
+Token count $N=144$, width $D=256$, heads $=4$, head dim $=64$, depth $=2$.
+
+\section{Observations from the equations above}
+\begin{enumerate}[leftmargin=1.6em,itemsep=3pt]
+\item \textbf{Attention is already global.} The score matrix $S^{(h)}$ is a full $144\times144$
+(Section 27, b.3): every cell attends to every cell. Spatial reach is \emph{not} the limit.
+\item \textbf{Capacity is small.} Depth $=2$ and MLP ratio is only $2\times$ ($256\to512\to256$),
+vs.\ the usual $4\times$. The two blocks are $\approx1.05\text{M}$ parameters — a large slice of the
+$\sim$2–3M total — yet shallow.
+\item \textbf{Satellite conditioning is the weakest link.} Section 24: the model adds \emph{one}
+$256$-vector $v$ identically to all 144 cells — a pure global shift, no per-channel scale, no
+spatial dependence. It cannot change \emph{how} features interact per sensor. A FiLM modulation
+$\gamma\odot b+\beta$ or a learned conditioning token would be strictly more expressive.
+\item \textbf{Positional information is a single absolute table.} $\text{pos}\in\R^{144\times256}$
+(Section 25), no 2-D or relative structure; all geometry must be memorized.
+\item \textbf{The mixture head math is sound} and is \emph{not} the bottleneck — the
+$\min$-nesting and softplus means are well-behaved. The limits are attention depth/width and the
+conditioning mechanism.
+\end{enumerate}
+
+\section{Candidate levers (not yet applied)}
+\begin{itemize}[leftmargin=1.6em,itemsep=2pt]
+\item Raise \code{attn\_depth} $2\to4$ and MLP ratio $2\times\to4\times$ — cheapest capacity at 144 tokens.
+\item Replace the additive sat-bias with FiLM $\gamma\odot b+\beta$ (both from the embedding), or
+prepend a satellite conditioning token the grid attends to.
+\item Add 2-D / relative positional encoding instead of one absolute table.
+\item Consider a second attention stage at $24\times24$: the flattened-peak symptom
+(\code{peak\_ratio}$<1$ in \code{validate}) is partly decoder resolution, not only bottleneck depth.
+\end{itemize}
+Judge any change by transfer risk (the CV$\leftrightarrow$LB gap), not CV score alone.
+
+\end{document}

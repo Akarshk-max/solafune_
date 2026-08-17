@@ -1,0 +1,175 @@
+\chapter{Neural Networks From Zero}\label{ch:basics}
+
+This chapter builds the machinery every later chapter uses. Nothing here is specific to
+rainfall. If you finish it, you will be able to read the architecture chapters without
+looking anything up.
+
+\section{Everything is a grid of numbers}\label{sec:tensor}
+A satellite image is not a picture to a computer. It is a grid of numbers. If the infrared
+sensor measures brightness temperature at each point on a $41\times41$ grid, the computer
+holds $41\times41 = 1681$ numbers.
+
+Most satellites measure several \emph{channels} at once --- different wavelengths of light.
+Each channel is its own grid. Stack them and you get a block of numbers with three
+dimensions: height, width, and channel.
+
+\begin{jargon}
+\textbf{Tensor} --- just "a block of numbers with some number of dimensions." A single
+number is a 0-D tensor. A list is 1-D. A grid/image is 2-D. A stack of image channels is
+3-D. Add time and you have 4-D. The word sounds intimidating; it means nothing more than
+this.
+
+\textbf{Shape} --- the size along each dimension, written like \shape{(41, 41, 8)}: 41 rows,
+41 columns, 8 channels.
+
+\textbf{Channel} --- one measurement type at every location. An ordinary photo has 3
+channels (red, green, blue). A weather satellite might have 16 (various infrared and
+visible wavelengths). A weather model might have 69 (temperature, humidity, wind at many
+altitudes).
+\end{jargon}
+
+Throughout this booklet, whenever data flows between modules, we will state its shape.
+Tracking shapes is the single most useful habit for understanding an architecture.
+
+\section{What a model actually is}
+A model is a function with adjustable knobs.
+
+\begin{equation}
+\hat y = f_\theta(x)
+\end{equation}
+
+\begin{symbols}
+\begin{tabular}{@{}ll@{}}
+$x$ & the input --- e.g. a \shape{(41,41,8)} block of satellite measurements \\
+$\theta$ & the knobs --- typically millions of numbers, called \emph{parameters} or \emph{weights} \\
+$f_\theta$ & the fixed recipe of operations, with the knobs plugged in \\
+$\hat y$ & the output --- e.g. a \shape{(41,41)} grid of predicted rain rates \\
+\end{tabular}
+\end{symbols}
+
+\begin{plainwords}
+The recipe $f$ never changes --- it is decided by the architect (that is the "architecture").
+The knobs $\theta$ start as random numbers and get adjusted until the outputs are good.
+"Training a model" means "turning the knobs." "Designing an architecture" means "choosing
+the recipe."
+\end{plainwords}
+
+\section{The single building block: the linear layer}
+The smallest useful operation takes a list of numbers and produces a different list of
+numbers, by multiplying and adding:
+
+\begin{equation}
+z = Wx + b
+\end{equation}
+
+\begin{symbols}
+\begin{tabular}{@{}ll@{}}
+$x$ & input list of, say, 8 numbers \\
+$W$ & a table (matrix) of knobs; if we want 16 outputs from 8 inputs, $W$ is $16\times8$ \\
+$b$ & a list of 16 "bias" knobs, one per output, added at the end \\
+$z$ & output list of 16 numbers \\
+\end{tabular}
+\end{symbols}
+
+Concretely, output number $k$ is:
+\begin{equation}
+z_k = \sum_{m=1}^{8} W_{k,m}\,x_m + b_k
+\end{equation}
+
+\begin{plainwords}
+Each output is a weighted blend of all the inputs, plus an offset. The weights say how much
+each input matters for that output. That is genuinely all a linear layer does.
+\end{plainwords}
+
+\begin{worked}
+Suppose $x = [2, 5]$ (two inputs), and we want one output.
+Let $W = [0.5,\ -1.0]$ and $b = 3$.
+
+Then $z = 0.5\times 2 + (-1.0)\times 5 + 3 = 1 - 5 + 3 = -1$.
+
+If training decides input 2 should matter less, it might nudge $W$ to $[0.5, -0.2]$,
+giving $z = 1 - 1 + 3 = 3$. That nudging is all that learning is.
+\end{worked}
+
+\section{Why we need activations (non-linearity)}
+If you stack linear layers, you get\ldots another linear layer. Two blends in a row is
+still just a blend. To let the model represent curves, thresholds, and "if this then that,"
+we insert a simple bent function between layers.
+
+The standard choice is ReLU (Rectified Linear Unit):
+\begin{equation}
+\mathrm{ReLU}(z) = \max(0, z)
+\end{equation}
+
+\begin{plainwords}
+Negative numbers become zero; positive numbers pass through unchanged. That is the entire
+function. This one kink is enough --- stack enough of them and the network can approximate
+essentially any relationship. It is the difference between a model that can only draw
+straight lines and one that can draw any shape.
+\end{plainwords}
+
+Two other activations appear in this booklet:
+
+\begin{equation}
+\mathrm{Sigmoid}(z) = \frac{1}{1+e^{-z}}
+\qquad\text{(squashes any number into the range 0 to 1)}
+\end{equation}
+
+Used when the output should be a probability --- "is it raining here?" A large positive $z$
+gives nearly 1, a large negative $z$ gives nearly 0, and $z=0$ gives exactly 0.5.
+
+\begin{equation}
+\mathrm{Softmax}(z)_k = \frac{e^{z_k}}{\sum_{m} e^{z_m}}
+\end{equation}
+
+\begin{symbols}
+\begin{tabular}{@{}ll@{}}
+$z$ & a list of raw scores, one per category (called \emph{logits}) \\
+$z_k$ & the score for category $k$ \\
+$e^{z_k}$ & exponential --- makes everything positive and exaggerates differences \\
+$\sum_m e^{z_m}$ & the total, used to divide so the results sum to exactly 1 \\
+\end{tabular}
+\end{symbols}
+
+\begin{plainwords}
+Softmax turns a list of arbitrary scores into a list of probabilities that add up to 100\%.
+Use it when the answer is "which one of these categories?" --- for example, which of five
+rainfall bands this pixel falls into. It appears constantly in this booklet, because every
+mixture-of-experts router uses it to decide how much to trust each expert.
+\end{plainwords}
+
+\begin{worked}
+Scores $z = [2.0,\ 1.0,\ 0.1]$ for three rainfall classes.
+
+$e^{2.0}=7.39$, $e^{1.0}=2.72$, $e^{0.1}=1.11$. Total $=11.22$.
+
+Probabilities: $7.39/11.22 = 0.659$, $2.72/11.22 = 0.242$, $1.11/11.22 = 0.099$.
+
+So: 66\% class 1, 24\% class 2, 10\% class 3. They sum to 1. Note how a score gap of 1.0
+became a probability ratio of nearly 3:1 --- softmax amplifies differences.
+\end{worked}
+
+\section{Stacking into a network}
+A multi-layer perceptron (MLP) is linear layers with activations between them:
+
+\begin{equation}
+h_1 = \mathrm{ReLU}(W_1 x + b_1),\qquad
+h_2 = \mathrm{ReLU}(W_2 h_1 + b_2),\qquad
+\hat y = W_3 h_2 + b_3
+\end{equation}
+
+\begin{jargon}
+\textbf{Layer} --- one such step. \textbf{Hidden layer} --- any layer that is not the final
+output; $h_1$ and $h_2$ here. \textbf{Deep} --- having many layers; that is the entire
+origin of the term "deep learning." \textbf{Feed-forward network} / \textbf{FFN} --- another
+name for an MLP; you will see "FFN" inside expert modules in later chapters. \textbf{Width}
+--- how many numbers in a hidden layer. \textbf{Depth} --- how many layers.
+\end{jargon}
+
+An MLP is the simplest complete neural network. In Chapter~\ref{ch:kgmoe} you will meet a
+mixture-of-experts model whose 16 experts are each nothing more than a small MLP.
+
+\begin{keyidea}
+A neural network is a long chain of "blend the numbers, then bend them." Everything else in
+this booklet is a clever choice about \emph{which} numbers get blended with which.
+\end{keyidea}

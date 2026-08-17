@@ -1,0 +1,292 @@
+\documentclass[11pt]{article}
+\usepackage[margin=1in]{geometry}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{xcolor}
+\usepackage{hyperref}
+\hypersetup{colorlinks=true,linkcolor=blue}
+\newcommand{\R}{\mathbb{R}}
+\newcommand{\by}{\!\times\!}
+\newcommand{\sm}{\mathrm{softmax}}
+
+\title{\textbf{The Swin Bottleneck, From Scratch}\\[4pt]
+\large Replacing global self-attention with shifted-window attention at the
+$12\by12$ bottleneck --- every equation, no prior transformer knowledge assumed}
+\date{}
+
+\begin{document}
+\maketitle
+
+\section{What we are changing, in one sentence}
+
+Today the bottleneck lets \emph{every} location on the $12\by12$ grid look at
+\emph{every other} location at once (``global attention''). We will replace that
+with the Swin scheme: each location looks only inside a small $4\by4$
+\emph{window}, and every other layer the windows are \emph{shifted} so the
+information still spreads across the whole grid over a few steps. This section
+builds up every idea needed to understand that, starting from nothing.
+
+\section{Background: what is a ``token'' and what is attention?}
+
+\paragraph{Tokens.} The bottleneck tensor is $b\in\R^{256\by12\by12}$: a
+$12\by12$ grid where each cell holds a $256$-number vector. If we forget the grid
+shape for a moment and just list the cells, we have $N=12\by12=144$ vectors, each
+of dimension $D=256$. Stack them into a matrix
+\[
+X=\begin{bmatrix} x_1^\top \\ \vdots \\ x_N^\top \end{bmatrix}\in\R^{N\by D},
+\qquad N=144,\ D=256 .
+\]
+Each row $x_i$ is one ``token'' --- think of it as the model's summary of what is
+happening at grid cell $i$.
+
+\paragraph{The one idea behind attention.} We want each token to update itself by
+\emph{gathering information from other tokens}. Attention does this as a
+\emph{weighted average}: token $i$'s new value is a blend of all tokens' values,
+where the blend weights are large for tokens that are ``relevant'' to $i$ and
+small otherwise. Everything below is just how those weights are computed.
+
+\paragraph{Queries, keys, values.} From each token we compute three vectors by
+multiplying with three learned matrices $W^Q,W^K,W^V\in\R^{D\by d}$:
+\[
+Q=XW^Q,\qquad K=XW^K,\qquad V=XW^V,\qquad Q,K,V\in\R^{N\by d}.
+\]
+Intuition: the \emph{query} $q_i$ says ``what am I looking for''; the \emph{key}
+$k_j$ says ``what do I offer''; the \emph{value} $v_j$ is ``what I will hand over
+if you attend to me.''
+
+\paragraph{Similarity, scaling, softmax.} The relevance of token $j$ to token $i$
+is the dot product $q_i\!\cdot k_j$. Collect all pairs into a score matrix and
+scale by $\sqrt d$ (keeps numbers from blowing up as $d$ grows):
+\[
+S=\frac{QK^\top}{\sqrt d}\in\R^{N\by N},\qquad
+S_{ij}=\frac{q_i\cdot k_j}{\sqrt d}.
+\]
+Turn each row of scores into weights that are positive and sum to $1$ using the
+softmax function:
+\[
+A_{ij}=\frac{\exp(S_{ij})}{\sum_{k=1}^{N}\exp(S_{ik})},\qquad
+\sum_{j=1}^N A_{ij}=1 .
+\]
+$A_{ij}$ is ``how much token $i$ listens to token $j$.''
+
+\paragraph{The weighted average.} Finally each token becomes the $A$-weighted
+average of all value vectors:
+\[
+\mathrm{Attention}(Q,K,V)=A\,V\in\R^{N\by d},\qquad
+(\!AV)_i=\sum_{j=1}^N A_{ij}\,v_j .
+\]
+
+\paragraph{Multiple heads.} We do this $h$ times in parallel with independent
+matrices (each ``head'' can specialise), then concatenate and mix with $W^O$:
+\[
+\mathrm{head}_m=\mathrm{Attention}(XW^Q_m,\,XW^K_m,\,XW^V_m),\quad m=1..h,
+\]
+\[
+\mathrm{MHA}(X)=\big[\mathrm{head}_1\,\|\cdots\|\,\mathrm{head}_h\big]\,W^O,
+\qquad W^O\in\R^{D\by D}.
+\]
+Here $h=4$ heads and each head width is $d=D/h=64$.
+
+\paragraph{The transformer block.} One block wraps $\mathrm{MHA}$ and a small
+2-layer network (the MLP) with LayerNorm ($\mathrm{LN}$, which standardises each
+token's $256$ numbers) and residual ``$+$'' shortcuts:
+\begin{align}
+\hat z &= z + \mathrm{MHA}(\mathrm{LN}(z)), \label{eq:blk1}\\
+z' &= \hat z + \mathrm{MLP}(\mathrm{LN}(\hat z)),\qquad
+\mathrm{MLP}(u)=\big(\mathrm{GELU}(u W_1+b_1)\big)W_2+b_2, \label{eq:blk2}
+\end{align}
+with $W_1\in\R^{256\by512},\,W_2\in\R^{512\by256}$.
+
+\section{The current bottleneck (what Swin replaces)}
+
+We flatten $b$ to $N=144$ tokens, add a learned \emph{absolute} position code
+$P\in\R^{144\by256}$ (so tokens know where they sit --- attention itself is
+order-blind), and run two blocks of Eqs.~\eqref{eq:blk1}--\eqref{eq:blk2}:
+\[
+z^{(0)} = \mathrm{flatten}(b) + P,\qquad
+z^{(2)} = \mathrm{Block}_2(\mathrm{Block}_1(z^{(0)})).
+\]
+\textbf{Key property (the thing we change):} the score matrix $S$ is
+$144\by144$ --- \emph{every} token attends to \emph{every} token. Global, but with
+no built-in sense of locality or distance.
+
+\section{Swin: the three ingredients}
+
+Swin (``\textbf{S}hifted \textbf{win}dow'') keeps the same attention machinery but
+changes \emph{who is allowed to attend to whom}, via three additions:
+\begin{enumerate}
+\item \textbf{Windows}: cut the grid into small $M\by M$ tiles and attend only
+      \emph{inside} each tile.
+\item \textbf{Shift}: every other layer, slide the tiling by half a window so
+      tokens meet neighbours that were in a different tile before.
+\item \textbf{Relative position bias}: tell attention how far apart two tokens are
+      \emph{inside} a window, and let it learn a preference for each offset.
+\end{enumerate}
+We use window size $M=4$ on the $12\by12$ grid.
+
+\section{Ingredient 1 --- window partitioning}
+
+Reshape the token grid $z\in\R^{H\by W\by D}$ (here $H=W=12$) into
+non-overlapping $M\by M$ windows. Formally, split each axis into
+$\tfrac{H}{M}$ blocks of length $M$:
+\[
+z\in\R^{H\by W\by D}\ \longrightarrow\
+z\in\R^{\frac{H}{M}\by M\by \frac{W}{M}\by M\by D}\
+\xrightarrow{\text{permute}}\
+Z\in\R^{\,n_w\by M^2\by D},\quad
+n_w=\frac{H}{M}\cdot\frac{W}{M}.
+\]
+For us: $H\!=\!W\!=\!12,\ M\!=\!4\Rightarrow n_w=3\by3=9$ windows, each holding
+$M^2=16$ tokens. Attention is now run \emph{independently} on each window: the
+score matrix is $16\by16$, not $144\by144$.
+
+\section{Ingredient 3 --- windowed attention with relative position bias}
+
+(We take ingredient 3 before 2 because W-MSA is the building block.)
+
+\paragraph{Within one window} of $M^2=16$ tokens with per-window
+$Q,K,V\in\R^{M^2\by d}$, attention gets one extra term $B$:
+\[
+\boxed{\ \mathrm{W\text{-}Attn}(Q,K,V)=\sm\!\Big(\frac{QK^\top}{\sqrt d}+B\Big)V\ }
+\qquad B\in\R^{M^2\by M^2}.
+\]
+$B$ is the \textbf{relative position bias}: a learned number added to the score of
+each ordered pair of in-window positions, \emph{before} softmax.
+
+\paragraph{Where $B$ comes from.} Give each of the $16$ window tokens a 2-D
+coordinate $(r,c)$ with $r,c\in\{0,1,2,3\}$. For tokens $i=(r_i,c_i)$ and
+$j=(r_j,c_j)$ the relative offset is
+\[
+(\Delta r,\Delta c)=(r_i-r_j,\ c_i-c_j),\qquad
+\Delta r,\Delta c\in\{-(M\!-\!1),\dots,M\!-\!1\}=\{-3,\dots,3\}.
+\]
+There are $(2M-1)=7$ possible values on each axis, so $(2M-1)^2=49$ distinct
+offsets. We store a learned table $\hat B\in\R^{(2M-1)\by(2M-1)}$ (one such table
+\emph{per head}) and read the bias off it:
+\[
+B_{ij}=\hat B\big[\,\Delta r+(M\!-\!1),\ \Delta c+(M\!-\!1)\,\big]
+      =\hat B\big[\,\Delta r+3,\ \Delta c+3\,\big].
+\]
+So instead of the old $144\by256$ absolute code $P$, locality is encoded by just
+$49$ numbers per head ($49\by4=196$ total) that say ``a token two cells to my
+left should get this much more/less attention'' --- a translation-invariant,
+distance-aware prior. \textbf{We drop $P$ entirely and use $\hat B$.}
+
+\paragraph{Window multi-head version (W-MSA).} Exactly the multi-head wrapper of
+\S2 applied per window, each head with its own $\hat B^{(m)}$:
+\[
+\mathrm{head}_m=\sm\!\Big(\tfrac{Q_mK_m^\top}{\sqrt d}+B^{(m)}\Big)V_m,\qquad
+\mathrm{W\text{-}MSA}(Z)=\big[\mathrm{head}_1\|\cdots\|\mathrm{head}_h\big]W^O .
+\]
+
+\section{Ingredient 2 --- shifted windows (SW-MSA)}
+
+With fixed windows, a token never sees across its window border --- information
+cannot cross the $4\by4$ tile edges. Swin fixes this by \emph{shifting} the whole
+tiling by $s=\lfloor M/2\rfloor=2$ cells every other layer, using a
+\textbf{cyclic shift} (a wrap-around roll):
+\[
+\tilde z_{r,c,:}=z_{\,(r+s)\bmod H,\ (c+s)\bmod W,\ :}\,,\qquad s=2 .
+\]
+We then window-partition $\tilde z$ and run the same W-MSA. Because the tiling
+moved by half a window, each new window straddles four old windows, so tokens now
+mix across the previous borders. After attention we undo the roll (shift by
+$-s$).
+
+\paragraph{The masking subtlety.} The cyclic roll wraps tokens from the far edge
+of the grid into the same window as tokens from the near edge --- these are
+\emph{not} true spatial neighbours and must not attend to each other. We prevent
+it with an additive attention mask $\mathcal M\in\R^{M^2\by M^2}$ per window:
+\[
+\mathrm{SW\text{-}Attn}(Q,K,V)=\sm\!\Big(\tfrac{QK^\top}{\sqrt d}+B+\mathcal M\Big)V,
+\qquad
+\mathcal M_{ij}=
+\begin{cases}
+0, & i,j \text{ from the same original region},\\[2pt]
+-\infty, & \text{otherwise.}
+\end{cases}
+\]
+$-\infty$ (in code, a large negative like $-100$) makes $\exp(\cdot)=0$, so those
+pairs get exactly zero attention weight. Regions are labelled by which of the (up
+to) $3\by3$ contiguous blocks each token fell into after the shift; the mask is
+fixed (not learned) and precomputed once.
+
+\section{A Swin stage = one W-MSA block then one SW-MSA block}
+
+Swin blocks come in \textbf{pairs}: a regular-window block followed by a
+shifted-window block. Writing $z^{l-1}$ for the pair input:
+\begin{align}
+\hat z^{\,l} &= \mathrm{W\text{-}MSA}\big(\mathrm{LN}(z^{l-1})\big)+z^{l-1}, &
+z^{l} &= \mathrm{MLP}\big(\mathrm{LN}(\hat z^{\,l})\big)+\hat z^{\,l}, \label{eq:swin1}\\[2pt]
+\hat z^{\,l+1} &= \mathrm{SW\text{-}MSA}\big(\mathrm{LN}(z^{l})\big)+z^{l}, &
+z^{l+1} &= \mathrm{MLP}\big(\mathrm{LN}(\hat z^{\,l+1})\big)+\hat z^{\,l+1}. \label{eq:swin2}
+\end{align}
+The first block mixes \emph{within} windows; the second mixes \emph{across} the
+old borders. Two layers, and every token has (indirectly) reached its wider
+neighbourhood --- local focus early, global reach through the shift.
+
+\paragraph{Our drop-in.} The current bottleneck has exactly two attention blocks.
+We replace them one-for-one with this single W-MSA/SW-MSA pair
+(Eqs.~\eqref{eq:swin1}--\eqref{eq:swin2}), same $D=256$, same $h=4$, at the same
+place (right after the satellite-bias injection). The absolute code $P$ is
+removed; the relative table $\hat B$ takes over. Nothing else in the encoder,
+decoder, or heads changes.
+
+\section{Our concrete instantiation (all the numbers)}
+
+\begin{center}
+\begin{tabular}{lll}
+\toprule
+symbol & meaning & value \\
+\midrule
+$H\by W$ & bottleneck grid & $12\by12$ \\
+$D$      & channel / token dim & $256$ \\
+$h$      & attention heads & $4$ \\
+$d=D/h$  & head width & $64$ \\
+$M$      & window size & $4$ \\
+$n_w=(H/M)(W/M)$ & windows per layer & $9$ \\
+$M^2$    & tokens per window & $16$ \\
+$s=\lfloor M/2\rfloor$ & cyclic shift (SW-MSA) & $2$ \\
+$(2M-1)^2$ & relative-bias entries per head & $49$ \\
+--- & Swin blocks (W-MSA then SW-MSA) & $2$ \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\section{Cost and parameter comparison}
+
+\paragraph{Attention entries.} Global attention forms an $N\by N$ score matrix per
+head: $N^2=144^2=20{,}736$. Windowed attention forms $n_w$ small matrices:
+$n_w\cdot(M^2)^2=9\cdot16^2=2{,}304$ --- a $\tfrac{N}{M^2}=\tfrac{144}{16}=9\times$
+reduction. (At this small grid the speed is not the point; the \emph{inductive
+bias} is.)
+
+\paragraph{Parameters.} The $Q,K,V,O$ projections and the MLP are
+\emph{unchanged} in shape, so those parameter counts are identical to the current
+blocks. The only bookkeeping change:
+\[
+\underbrace{P\in\R^{144\by256}}_{\text{removed: }36{,}864}
+\quad\longrightarrow\quad
+\underbrace{\hat B:\ 49\by4}_{\text{added: }196}.
+\]
+Net: the Swin bottleneck is \emph{slightly smaller} than the current one --- good
+for the transfer-risk constraint (no capacity added). The fixed shift mask
+$\mathcal M$ has zero learned parameters.
+
+\section{Summary of what actually changes}
+
+\begin{enumerate}
+\item Flatten stays; \textbf{delete} the absolute position code $P$.
+\item Partition the $12\by12$ grid into $9$ windows of $16$ tokens.
+\item \textbf{Block 1 (W-MSA)}: attention within each window, plus the learned
+      relative-position bias $B$ (Eq.~in \S7).
+\item \textbf{Block 2 (SW-MSA)}: cyclic-shift by $2$, window again, add the same
+      $B$ \emph{and} the fixed cross-region mask $\mathcal M$, then shift back.
+\item Same residual/LN/MLP wrappers, same $256$ dim, same $4$ heads, same
+      insertion point. Encoder, decoder, and the four output heads are untouched.
+\end{enumerate}
+The single conceptual change: \emph{who attends to whom} --- from ``everyone to
+everyone, position given by an absolute code'' to ``neighbours within a shifting
+window, position given by a distance-aware relative bias.''
+
+\end{document}

@@ -1,0 +1,315 @@
+\chapter{DPSformer --- Split by Branch: a Dedicated Heavy-Rain Pathway}\label{ch:dpsformer}
+
+\begin{center}\small
+\emph{DPSformer: A long-tail-aware model for improving heavy rainfall prediction},
+arXiv:2509.25208 (2025). \url{https://arxiv.org/abs/2509.25208}
+\end{center}
+
+\noindent This is the most important chapter in the booklet for deciding \emph{whether} to
+build experts at all, because it is the only paper that runs the decisive experiment:
+architecture versus loss-tweaking, head to head.
+
+\section{The problem in one page}
+The task is \textbf{post-processing}: a physics-based weather model (ECMWF's TIGGE) has
+already produced a rainfall forecast. It is systematically wrong, especially for heavy rain.
+A neural network learns to correct it.
+
+\begin{jargon}
+\textbf{NWP} --- Numerical Weather Prediction; simulating the atmosphere with physics
+equations on a supercomputer. \textbf{Post-processing} --- learning to correct an NWP
+forecast using past forecast/observation pairs. This is structurally identical to our
+situation: we have a base model whose predictions we want experts to fix.
+\end{jargon}
+
+The authors start from an observation that ought to change how you approach long-tail
+problems. The computer-vision community has a well-developed toolkit for class imbalance ---
+focal loss, logit adjustment, resampling, balanced-logit noise. The authors applied these to
+rainfall. They did not merely underperform; several made things \emph{worse}.
+
+\begin{center}\small
+\begin{tabular}{@{}lrr@{}}
+\toprule
+Method (at 50\,mm/6h threshold) & CSI & Feature quality (CH) \\
+\midrule
+SegFormer baseline & 0.050 & 2.5 \\
++ Logit Adjustment & 0.045 & 2.6 \\
++ Balancing Logit Variation & 0.051 & 2.2 \\
++ Focal loss / resampling & no gain & $<$ 2.8 \\
+\textbf{DPSformer (architectural fix)} & \textbf{0.067} & \textbf{19.7} \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\begin{jargon}
+\textbf{CH score} (Calinski--Harabasz) --- measures how well-separated the internal feature
+clusters are. High means the network's internal representation clearly distinguishes heavy
+rain from everything else. It is a diagnostic of the \emph{features}, not the predictions.
+\end{jargon}
+
+\begin{keyidea}
+Every method that adjusts the model's \emph{output} left the feature quality at $\approx2.5$.
+The architectural fix raised it to $19.7$ --- nearly eight times better. The diagnosis: the
+network's internal representation never learned what heavy rain \emph{looks like}, and no
+amount of re-weighting the final decision can conjure a feature that was never learned. You
+must change the architecture so something is structurally obliged to model heavy rain.
+\end{keyidea}
+
+\section{The data journey}
+\begin{center}\small
+\begin{tabular}{@{}ll@{}}
+\toprule
+Input & ECMWF TIGGE forecast, 27 variables \\
+& pressure levels 500/700/850/925\,hPa: temperature, geopotential height, \\
+& $u$/$v$ wind, specific humidity \\
+& surface: 2\,m temperature, 10\,m winds, total precipitation, \\
+& total column water, CAPE, mean sea level pressure \\
+Resolution & $0.25^\circ$, 6-hourly, $64\times64$ grid over China (19.5--35.25$^\circ$N) \\
+Target & TRMM 3B42 satellite rainfall, 6-hour accumulations \\
+Period & 2007--2010 train (11{,}688 samples), 2011 validation, 2012 test \\
+Output & 6 rainfall classes per pixel \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\begin{jargon}
+\textbf{CAPE} --- Convective Available Potential Energy; how much buoyant energy is available
+for thunderstorms. High CAPE is a strong precursor of heavy convective rain, which is why
+including it matters.
+\end{jargon}
+
+The six output classes: $<0.1$, 0.1--3, 3--10, 10--20, 20--50, and $\ge50$\,mm/6h. Note that
+the task is framed as \textbf{classification into intensity bands}, not regression of a
+number --- a choice several papers here make, because it lets the loss treat bands
+separately.
+
+\section{The architecture}
+\begin{figure}[h]\centering
+\begin{tikzpicture}[node distance=5mm and 9mm]
+\node[data] (in) {TIGGE\\\shape{64$\times$64$\times$27}};
+\node[block, above right=7mm and 11mm of in] (bb) {\textbf{Backbone}\\SegFormer-b0\\downsamples\\(global context)};
+\node[expert, below right=7mm and 11mm of in] (sb) {\textbf{Spatial branch}\\no downsampling\\(heavy-rain detail)};
+\node[block, right=40mm of in] (fuse) {Adaptive fusion\\channel attention\\+ offsets $\mathcal O^l$};
+\node[block, right=of fuse] (dec) {Decoder};
+\node[data, right=of dec] (out) {6-class\\rain map};
+\draw[arr] (in)--(bb); \draw[arr] (in)--(sb);
+\draw[arr] (bb)--(fuse); \draw[arr] (sb)--(fuse);
+\draw[arr] (fuse)--(dec); \draw[arr] (dec)--(out);
+\node[loss, above=5mm of bb] (l1) {$\mathcal L_{\text{main}}$: CE with logit adjustment + Dice};
+\node[loss, below=5mm of sb] (l2) {$\mathcal L_{\text{spatial}}$: Dice + weighted CE with BLV};
+\draw[arr,dashed] (bb)--(l1); \draw[arr,dashed] (sb)--(l2);
+\end{tikzpicture}
+\caption{DPSformer. Two branches read the same input. The lower one never downsamples and is
+supervised with a loss that only counts heavy rain.}
+\end{figure}
+
+\subsection{Why two branches}
+\begin{plainwords}
+Recall from Chapter~\ref{ch:arch} that encoders shrink the image to widen their view. That is
+excellent for "is this a monsoon situation?" and terrible for "exactly which 3 pixels are
+about to receive 60\,mm." Downsampling literally averages away small intense features ---
+and small intense features \emph{are} extreme rainfall.
+
+So DPSformer runs a second branch that never shrinks anything. It keeps full resolution
+throughout, costing more compute, and its loss ignores everything except heavy rain. It is
+structurally incapable of spending its capacity on drizzle. That is what "a dedicated
+expert" means here: not a separate model, but a separate pathway with its own objective.
+\end{plainwords}
+
+\subsection{The fusion module}
+Merging the two branches naively causes disagreement at rain-cell boundaries. DPSformer
+predicts, per pixel, a small spatial offset saying "take your feature from slightly over
+there instead."
+
+First, measure how similar each pixel's features are to its 8 neighbours, giving a similarity
+map $\mathcal S^l$. Then:
+\begin{align}
+\mathcal D^{l} &= \mathrm{Conv}_{3\times3}\big(\mathrm{Concat}(\mathcal Z^{l}, \mathcal S^{l})\big)\\
+\mathcal A^{l} &= \mathrm{Sigmoid}\big(\mathrm{Conv}_{3\times3}(\mathrm{Concat}(\mathcal Z^{l}, \mathcal S^{l}))\big)\\
+\mathcal O^{l} &= \mathcal D^{l}\cdot\mathcal A^{l}
+\end{align}
+
+\begin{symbols}
+\begin{tabular}{@{}ll@{}}
+$\mathcal Z^l$ & the initially fused feature map at level $l$ \\
+$\mathcal S^l$ & cosine similarity of each pixel to its 8 neighbours \\
+$\mathrm{Concat}$ & stack the two along the channel dimension \\
+$\mathcal D^l$ & predicted offset \emph{direction} --- which way to look \\
+$\mathcal A^l$ & predicted offset \emph{magnitude}, squashed to $[0,1]$ by sigmoid \\
+$\mathcal O^l$ & final offset = direction $\times$ magnitude \\
+$G$ & number of groups resampled independently \\
+\end{tabular}
+\end{symbols}
+
+\begin{plainwords}
+A pixel sitting on the ragged edge between "heavy" and "moderate" has confused features. The
+module lets it borrow features from a neighbour that sits confidently inside a region.
+Direction and magnitude are predicted separately so the network can say "shift a lot that
+way" or "don't shift at all" independently. The effect is to sharpen boundaries between
+rainfall classes rather than leaving a smeared transition.
+\end{plainwords}
+
+\section{The loss functions, decoded}
+The overall loss is a 50/50 blend of the two branches' losses:
+\begin{equation}
+\mathcal L_{\text{overall}} = (1-\alpha)\,\mathcal L_{\text{main}} + \alpha\,\mathcal L_{\text{spatial}},
+\qquad \alpha = 0.5
+\end{equation}
+
+\subsection{Dice loss --- and the trick that makes it a heavy-rain expert}
+\begin{equation}
+\mathcal L_{\text{Dice}} = 1 - \frac{2\,TP}{2\,TP + FP + FN}
+\end{equation}
+
+\begin{plainwords}
+This is one minus the Dice overlap from Chapter~\ref{ch:metrics}. Perfect overlap gives loss
+0; no overlap gives loss 1. Its virtue over cross-entropy is that it is computed from
+\emph{overlap of the positive region only} --- the vast correct-dry area (TN) never appears,
+so a huge dry background cannot drown the signal.
+
+Now the crucial detail: \textbf{DPSformer merges classes 0--3 into "background" and keeps
+only classes 4 and 5 --- 20\,mm/6h and above --- as positive.} The Dice loss therefore
+literally cannot see anything except heavy rain. This single line converts a general
+segmentation loss into a heavy-rain expert's objective, with no architectural gate at all.
+\end{plainwords}
+
+\begin{keyidea}
+If you want an expert for one intensity band, you do not necessarily need a router. You can
+simply give that branch a loss that treats every other band as background. This is the
+cheapest possible way to build a binned expert, and it is what we should try first.
+\end{keyidea}
+
+\subsection{Logit adjustment (main branch)}
+\begin{equation}
+\tilde z_i^{k} = z_i^{k} + \tau\log\pi_k
+\end{equation}
+
+\begin{symbols}
+\begin{tabular}{@{}ll@{}}
+$z_i^k$ & raw score for class $k$ at pixel $i$, before softmax \\
+$\pi_k$ & prior probability of class $k$ --- how common it is in training data \\
+$\log\pi_k$ & log of that; large negative for rare classes \\
+$\tau$ & strength knob, set to 0.5 \\
+$\tilde z_i^k$ & adjusted score, fed to cross-entropy \\
+\end{tabular}
+\end{symbols}
+
+\begin{worked}
+Class 5 ($\ge$50\,mm) occurs in 0.1\% of pixels, so $\pi_5 = 0.001$ and
+$\log \pi_5 = -6.9$. With $\tau=0.5$ we add $-3.45$ to its score \emph{during training}.
+
+Why handicap the rare class? Because we are adding it to the score the model must overcome.
+To predict class 5, the network must now produce a score $3.45$ higher than it otherwise
+would --- it must be genuinely confident. At test time the adjustment is removed, so the
+model's learned confidence is exactly the amount that compensates for the prior. In effect
+the model is taught to output "how much evidence is there for heavy rain, over and above how
+rare it is."
+\end{worked}
+
+\subsection{Balancing Logit Variation (spatial branch)}
+\begin{equation}
+\hat z_i^{k} = z_i^{k} + \frac{c_k}{\max_j c_j}\,\mathcal N(0,\sigma^2),
+\qquad
+c_k = \log\!\left(\frac{\sum_j q_j}{q_k}\right)
+\end{equation}
+
+\begin{symbols}
+\begin{tabular}{@{}ll@{}}
+$q_k$ & how many training pixels belong to class $k$ \\
+$\sum_j q_j$ & total pixels \\
+$c_k$ & log of "one over the frequency of class $k$" --- big for rare classes \\
+$c_k/\max_j c_j$ & rescaled so the rarest class gets 1 \\
+$\mathcal N(0,\sigma^2)$ & random Gaussian noise, $\sigma=0.5$ \\
+\end{tabular}
+\end{symbols}
+
+\begin{plainwords}
+During training, add random jitter to each class's score --- a lot of jitter for rare
+classes, almost none for common ones. Forcing the network to classify correctly \emph{despite}
+the noise makes it carve out a wider, more robust decision region for rare classes. Think of
+it as deliberately blurring the target during archery practice so you learn to hit the
+general area reliably rather than memorising one exact point.
+\end{plainwords}
+
+\subsection{Putting the two branch losses together}
+\begin{align}
+\mathcal L_{\text{spatial}} &= \gamma\,\mathcal L_{\text{Dice}} + (1-\gamma)\,\mathcal L_{\text{WCE}}(\hat z), \qquad \gamma = 0.7\\
+\mathcal L_{\text{main}} &= (1-\gamma)\,\mathcal L_{\text{CE}}(\tilde z) + \gamma\,\mathcal L_{\text{Dice}}
+\end{align}
+where WCE is cross-entropy weighted by $\sqrt{1/\text{class frequency}}$.
+
+\begin{plainwords}
+The spatial branch gets Dice (heavy rain only) plus noisy weighted cross-entropy --- it is
+pushed hard towards rare classes. The main branch gets prior-corrected cross-entropy plus
+Dice --- it stays calibrated on the whole distribution. Two branches, two objectives, one
+model. The division of labour is enforced by the losses, not by any routing.
+\end{plainwords}
+
+\section{Results}
+At the 50\,mm/6h threshold --- very heavy rain:
+
+\begin{center}\small
+\begin{tabular}{@{}lrrrrr@{}}
+\toprule
+Method & CSI $\uparrow$ & POD $\uparrow$ & FAR $\downarrow$ & F1 $\uparrow$ & $\Delta$SEDI $\uparrow$ \\
+\midrule
+Raw TIGGE (the NWP model) & 0.012 & 0.013 & 0.881 & 0.024 & --- \\
+Quantile mapping (classical) & 0.031 & 0.050 & 0.926 & 0.060 & 0.003 \\
+SegFormer (plain deep learning) & 0.050 & 0.126 & 0.920 & 0.096 & 0.049 \\
+WMSE-MS-SSIM & 0.048 & 0.170 & 0.932 & 0.092 & 0.066 \\
+OBDice & 0.056 & 0.108 & 0.895 & 0.106 & 0.053 \\
+\textbf{DPSformer} & \textbf{0.067} & \textbf{0.220} & 0.911 & \textbf{0.126} & \textbf{0.117} \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\begin{plainwords}
+Read POD: the raw physics model detected 1.3\% of very heavy rainfall events. DPSformer
+detects 22\% --- roughly seventeen times more. FAR remains high (0.911) because at this
+extremity nearly everything is hard; but among methods with comparable FAR, DPSformer detects
+far more. On the top 1\% most extreme cases its CSI reaches about 0.18, double the next best.
+\end{plainwords}
+
+\subsection{The ablation that justifies the architecture}
+\begin{center}\small
+\begin{tabular}{@{}lccrrr@{}}
+\toprule
+Configuration & High-res & Dual path & CSI & POD & FSS \\
+\midrule
+SegFormer baseline & --- & --- & 0.050 & 0.126 & 0.160 \\
++ high-res features & yes & --- & 0.055 & 0.127 & 0.152 \\
++ dual path & yes & yes & 0.060 & 0.170 & 0.164 \\
++ dual loss (full) & yes & yes & \textbf{0.067} & \textbf{0.220} & \textbf{0.197} \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+Note also the parameter comparison: SegFormer-b2 with 27.4M parameters scores CSI 0.046 ---
+\emph{worse} than the 3.75M baseline. DPSformer scores 0.067 with 16.9M.
+
+\begin{keyidea}
+Making the model bigger did not help. Making it \emph{structurally divided} did. This is the
+strongest available evidence that the mid/high/very-high expert idea is the right instinct
+--- and equally, that simply scaling up our existing model is not.
+\end{keyidea}
+
+\begin{lesson}
+This paper is our closest methodological match: correcting an existing forecast under a long
+tail. Four take-aways:
+
+\textbf{1. It validates the plan.} A dedicated heavy-rain pathway beat both bigger uniform
+models and every loss-only long-tail method. Our instinct to give heavy rain its own expert
+is supported by the only head-to-head experiment in the literature.
+
+\textbf{2. Diagnose before prescribing.} Their CH-score analysis showed the failure was in
+the \emph{features}. We should check the same on our base model: are heavy-rain internal
+representations separable at all? If yes, a weighted loss may suffice; if no, we need the
+architecture.
+
+\textbf{3. Steal the Dice trick.} Merging all non-target bins into "background" turns an
+ordinary loss into a per-bin expert objective, with no router, no gate, and therefore almost
+no added transfer risk. For us this is the lowest-risk way to build mid/high/very-high
+experts.
+
+\textbf{4. Don't just scale.} Their 27M-parameter model underperformed their 3.75M one. Adding
+capacity to a uniform architecture does not buy tail skill.
+\end{lesson}

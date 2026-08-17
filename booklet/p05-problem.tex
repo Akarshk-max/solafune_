@@ -1,0 +1,145 @@
+\chapter{The Problem All Ten Papers Are Solving}\label{ch:problem}
+
+\section{The physical setup}
+Rain is measured in three fundamentally different ways, and understanding which is which
+explains most of the design decisions in Part II.
+
+\begin{center}\small
+\begin{tabular}{@{}lp{5.2cm}p{5.2cm}@{}}
+\toprule
+Instrument & What it actually measures & Trade-off \\
+\midrule
+Rain gauge & Water collected in a bucket & Truth at one point; almost none exist in
+  much of the world \\
+Ground radar & Echo from raindrops aloft & Accurate and frequent; only near a radar
+  station, and whole countries have none \\
+Geostationary satellite (IR/VIS) & Cloud-top brightness temperature & Covers a hemisphere
+  every 10--15 min --- but sees \emph{cloud tops}, not rain \\
+Low-orbit satellite radar (GPM) & Rain profile from space & Accurate nearly everywhere ---
+  but revisits a given spot only every few days \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\begin{plainwords}
+The central bargain of satellite rainfall estimation: geostationary satellites give you
+constant coverage of the wrong quantity (how cold and high the cloud top is), while
+spaceborne radar gives you the right quantity far too rarely. So you train a model to
+translate the first into the second. Cold high cloud tops usually mean deep convection and
+heavy rain --- \emph{usually}. Thin cirrus is also very cold and produces no rain at all.
+Resolving that ambiguity is what the model is for.
+\end{plainwords}
+
+Our project sits exactly here: infrared imagery in, GPM rain rate out. Chapter~\ref{ch:oya}
+is the same problem solved at global scale, which is why it comes first.
+
+\section{The long tail, quantified}
+Here is the actual distribution of 12-hourly rainfall in ERA5, as reported by PA-Net:
+
+\begin{center}\small
+\begin{tabular}{@{}lrr@{}}
+\toprule
+Category & Range & Share of all grid cells \\
+\midrule
+Rainless & $[0, 0.1)$ mm & 80.76\% \\
+Light rain & $[0.1, 4)$ mm & 18.22\% \\
+Moderate rain & $[4, 13)$ mm & 0.96\% \\
+Heavy rain & $[13, 25)$ mm & 0.06\% \\
+Rainstorm & $[25, \infty)$ mm & 0.006\% \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\begin{plainwords}
+Read the last row again. Six thousandths of one percent. If you train on a million pixels,
+about sixty are rainstorms. A neural network sees the other 999{,}940 and concludes,
+correctly by its own scoring, that rainstorms essentially do not exist. Yet those sixty
+pixels are the only ones anybody actually cares about --- they are the flash floods.
+\end{plainwords}
+
+\begin{jargon}
+\textbf{Long tail} / \textbf{heavy tail} --- a distribution where rare extreme values stretch
+far out. \textbf{Class imbalance} --- the categorical version of the same problem.
+\textbf{Head} --- the common values (dry, drizzle). \textbf{Tail} --- the rare extremes.
+\textbf{Regression to the mean} --- the model's habit of predicting the safe average, which
+is what a long tail plus MSE produces.
+\end{jargon}
+
+\section{The three failure modes}
+Every paper in Part II is fighting at least one of these.
+
+\subsection{Failure 1: the model predicts drizzle everywhere}
+Shown numerically in the worked example of Chapter~\ref{ch:training}. Under MSE with a long
+tail, the loss-minimising strategy is to hedge towards the mean. The output is a smooth grey
+field that is never badly wrong and never useful.
+
+\subsection{Failure 2: blurring (the double penalty)}
+Even a model that does predict rain learns to smear it. A sharp, confident forecast that is
+slightly misplaced is punished twice --- a miss and a false alarm --- while a blurred one is
+punished only mildly. Optimisation therefore rewards vagueness.
+
+\begin{jargon}
+\textbf{Peak-shaving} --- the specific symptom where predicted maxima are systematically
+lower than observed maxima. If your model never predicts anything above 30\,mm while reality
+regularly reaches 80\,mm, you are peak-shaving. Chapter~\ref{ch:mpmoe} attacks this directly.
+\end{jargon}
+
+\subsection{Failure 3: the features for heavy rain are never learned}
+The subtlest and, per Chapter~\ref{ch:dpsformer}, the most important. It is not merely that
+the model's final decision is biased towards "no rain" --- it is that the internal
+representations never develop the ability to \emph{recognise} the signature of extreme
+convection, because it appeared too rarely to shape them.
+
+\begin{keyidea}
+This distinction decides which fix you need. If the problem is a biased final decision, a
+weighted loss fixes it. If the problem is that heavy-rain features were never learned, no
+amount of re-weighting the output helps --- you must change the architecture so that
+something is \emph{structurally required} to model heavy rain. Chapter~\ref{ch:dpsformer}
+demonstrates experimentally that for rainfall it is the second case.
+\end{keyidea}
+
+\section{The five ways to split the task}
+With that established, here is the map of Part II. Every paper divides the work; they differ
+in what defines the division.
+
+\begin{center}\small
+\begin{tabular}{@{}llp{6.4cm}@{}}
+\toprule
+Family & Split by & Chapters \\
+\midrule
+F1 & rainfall intensity & PA-Net (\ref{ch:panet}) --- more experts for heavier rain \\
+F2 & data source / regime & KG-AMoE (\ref{ch:kgmoe}), MP-MoE (\ref{ch:mpmoe}),
+     Spatial MoE (\ref{ch:spatialmoe}) \\
+F3 & processing stage or branch & Oya (\ref{ch:oya}), DPSformer (\ref{ch:dpsformer}),
+     WADEPre (\ref{ch:wadepre}), RectiCast (\ref{ch:recticast}) \\
+F4 & loss weights only & Leadsee-Precip (\ref{ch:leadsee}) \\
+F5 & training phase & ReFine (\ref{ch:refine}) \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\begin{plainwords}
+Reading order is deliberate, not chronological. Chapter~\ref{ch:oya} first because it is our
+exact problem and the simplest split (two stages). Then \ref{ch:dpsformer}, which proves
+architecture beats loss-tweaking. Then \ref{ch:panet}, the fullest expression of the
+intensity-routing idea you proposed. Then progressively more exotic splits. The final
+chapter assembles everything into one picture.
+\end{plainwords}
+
+\section{Our specific constraints}
+Three facts about our project shape how you should read every chapter:
+
+\begin{enumerate}[leftmargin=2em]
+\item \textbf{Transfer is the binding constraint.} Our evaluation climates differ from our
+      training climates. A technique that wins on internal validation but memorises training
+      geography will lose. Every learned component is a liability; every hand-set,
+      physically-motivated rule is comparatively safe.
+\item \textbf{Motion is negligible at our grid scale.} Cloud movement between frames is
+      sub-pixel, and shifting the infrared field along measured motion actively hurt. So
+      architectures built around advection and optical flow --- much of the nowcasting
+      literature --- are not applicable. Context, not motion, carries the signal.
+\item \textbf{We already have a base model.} We are not starting from scratch; we want
+      experts that \emph{correct} an existing prediction. That makes the
+      residual-correction papers (\ref{ch:recticast}, \ref{ch:refine}) unusually relevant,
+      and it changes what "expert" should mean for us.
+\end{enumerate}

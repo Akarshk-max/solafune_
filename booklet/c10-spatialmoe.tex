@@ -1,0 +1,138 @@
+\chapter{Spatial MoE, VMU-Diff and Huayu --- Three Shorter Profiles}\label{ch:spatialmoe}
+
+Three further approaches, presented more briefly because less of their detail is public or
+because they repeat patterns already covered in depth. Each still contributes one distinct
+idea.
+
+\section{Spatial Mixture-of-Experts --- routing by location}
+\begin{center}\small
+\emph{Spatial Mixture-of-Experts}, NeurIPS 2022, arXiv:2211.13491.
+\url{https://arxiv.org/abs/2211.13491}
+\end{center}
+
+\subsection{The idea}
+Every architecture so far routes on \emph{what} the data contains. Spatial MoE routes on
+\emph{where it is}. The paper introduces a sparsely-gated layer that "learns spatial structure
+in the input domain and routes experts at a fine-grained level."
+
+\begin{plainwords}
+Convolution assumes \emph{translation equivariance}: the same pattern means the same thing
+wherever it appears. For photographs that is sensible --- a cat is a cat in any corner of the
+frame.
+
+For weather it is false. The Intertropical Convergence Zone sits at particular latitudes. The
+Himalayas force air upward at fixed coordinates. Coastal convection differs systematically
+from oceanic convection. The same infrared signature genuinely means different things over the
+Sahara and over the Bay of Bengal.
+
+Spatial MoE lets the model exploit this by keeping different experts for different regions ---
+deliberately abandoning translation equivariance because the physics abandons it too.
+\end{plainwords}
+
+Training uses a self-supervised routing loss and damping of expert errors; the paper reports
+state-of-the-art medium-range weather prediction. Full equations require the PDF, which we
+could not extract.
+
+\begin{lesson}
+This is a genuinely different axis from intensity, and for us it is the \textbf{most dangerous
+one in the booklet}.
+
+Our binding constraint is that evaluation climates are disjoint from training climates. A
+location-routed model learns "in \emph{this} region, expect \emph{this} behaviour" --- which is
+precisely the kind of knowledge that cannot transfer to a region never seen. It would likely
+win our internal cross-validation and lose the real evaluation, which is exactly the failure
+pattern we have already observed once.
+
+Intensity routing is climate-agnostic: "very heavy rain" means the same thing everywhere.
+Location routing is climate-specific by construction. Prefer intensity.
+
+The one safe variant would be routing on \emph{physical} covariates that travel with the
+climate --- orography, land/sea mask, latitude band --- rather than on raw coordinates. Those
+generalise; memorised map positions do not.
+\end{lesson}
+
+\section{VMU-Diff --- coarse mean, then diffusion refinement}
+\begin{center}\small
+\emph{VMU-Diff: A Coarse-to-fine Multi-source Data Fusion Framework for Precipitation
+Nowcasting}, arXiv:2605.14597. \url{https://arxiv.org/pdf/2605.14597}
+\end{center}
+
+Inputs fuse radar (reflectivity, radial velocity, differential reflectivity, multiple
+elevation angles) with satellite (infrared brightness temperature, visible, water vapour).
+
+\textbf{Stage 1 --- deterministic coarse prediction:}
+\begin{equation}
+\hat Y_{\text{coarse}}=f_{\text{det}}(X_{\text{radar}},X_{\text{sat}})
+\end{equation}
+
+\textbf{Stage 2 --- conditional diffusion refinement:}
+\begin{align}
+q(y_t\mid y_0)&=\sqrt{\bar\alpha_t}\,y_0+\sqrt{1-\bar\alpha_t}\,\epsilon,
+\qquad \epsilon\sim\mathcal N(0,I)\\
+p_\theta(y_{t-1}\mid y_t)&=\mathcal N\big(y_{t-1};\ \mu_\theta(y_t,t,c),\ \sigma_t^2 I\big)
+\end{align}
+with conditioning $c=(\hat Y_{\text{coarse}},X_{\text{radar}},X_{\text{sat}})$, and total loss
+$\mathcal L=\mathcal L_{\text{det}}+\lambda\mathcal L_{\text{diff}}$ where
+$\mathcal L_{\text{diff}}=\mathbb E_{t,\epsilon}\lVert\epsilon-\epsilon_\theta(y_t,t,c)\rVert^2$.
+
+\begin{symbols}
+\begin{tabular}{@{}ll@{}}
+$y_0$ & the clean target image \\
+$y_t$ & the image after $t$ steps of noise have been added \\
+$\bar\alpha_t$ & a schedule controlling how much signal survives at step $t$ \\
+$\epsilon$ & the Gaussian noise that was added \\
+$\epsilon_\theta$ & the network, trained to identify which noise was added \\
+$c$ & the conditioning information the denoiser may consult \\
+\end{tabular}
+\end{symbols}
+
+\begin{plainwords}
+Diffusion is flow matching's older sibling (Chapter~\ref{ch:recticast}). Training: take a real
+image, add a known amount of noise, and ask the network to identify the noise. Generation:
+start from pure noise and repeatedly subtract the network's estimate, revealing a plausible
+image.
+
+The architecture is the same coarse-then-sharpen skeleton as RectiCast, with two differences:
+the sharpener is a diffusion model rather than flow matching, and there is no rectifier stage
+--- meaning it inherits exactly the distribution-shift problem RectiCast was written to fix.
+Reported gains are around 5--15\% CRPS over the coarse stage alone.
+\end{plainwords}
+
+\begin{lesson}
+Confirms the coarse-to-fine pattern but adds little beyond RectiCast, which handles the same
+structure more carefully. Its multi-sensor fusion is the transferable part: it demonstrates
+combining infrared satellite with other sources inside one conditioning vector, which is
+relevant if we ever add channels beyond IR.
+\end{lesson}
+
+\section{Huayu --- infrared-only, operational, and beating the gold standard}
+\begin{center}\small
+\emph{Huayu: Advanced Real-Time Precipitation Estimation from Geostationary Satellite},
+arXiv:2512.15222. \url{https://arxiv.org/abs/2512.15222}
+\end{center}
+
+FengYun-4B infrared observations only, covering a $120^\circ\times120^\circ$ domain, producing
+estimates every 15 minutes at $0.05^\circ$ resolution --- both finer than IMERG's 30 minutes
+and $0.1^\circ$.
+
+Validated against rain gauges: \textbf{CSI 0.693}, versus IMERG Final Run's 0.670 --- a 3.43\%
+improvement. The paper's motivation is latency: IMERG Final is excellent but arrives roughly
+3.5 months late, useless for real-time warning.
+
+Architecture details are not available in the public abstract.
+
+\begin{keyidea}
+Two independent groups --- Oya (Chapter~\ref{ch:oya}) and Huayu --- have now shown that a model
+using \emph{only} geostationary infrared can match or beat IMERG Final, the gauge-corrected,
+multi-satellite, months-of-latency reference product.
+
+For us this settles an important question. Our infrared-only input is not a handicap that caps
+what we can achieve. The ceiling is high. Whatever is limiting our performance is architecture,
+loss design, and training --- not the sensor.
+\end{keyidea}
+
+\begin{lesson}
+Huayu contributes no reusable method, but it establishes the performance ceiling, and that is
+worth knowing before deciding how much effort to invest. If two teams reached or exceeded the
+operational gold standard from infrared alone, the ambition of our project is realistic.
+\end{lesson}

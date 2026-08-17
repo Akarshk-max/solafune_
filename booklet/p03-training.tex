@@ -1,0 +1,158 @@
+\chapter{How Models Learn, and How the Long Tail Breaks Them}\label{ch:training}
+
+\section{The loss function: telling the model it is wrong}
+Training needs a single number measuring how bad the current predictions are. That number is
+the \textbf{loss}. Training = adjusting $\theta$ to make the loss small.
+
+For predicting a continuous quantity like rain rate, the default is Mean Squared Error:
+\begin{equation}
+\mathcal L_{\text{MSE}} = \frac{1}{N}\sum_{i=1}^{N}\big(\hat y_i - y_i\big)^2
+\end{equation}
+
+\begin{symbols}
+\begin{tabular}{@{}ll@{}}
+$N$ & number of pixels (or examples) being averaged \\
+$y_i$ & true rainfall at pixel $i$ \\
+$\hat y_i$ & predicted rainfall at pixel $i$ \\
+$(\hat y_i - y_i)^2$ & the error, squared so that sign does not matter and big errors hurt more \\
+\end{tabular}
+\end{symbols}
+
+\begin{worked}
+Three pixels. Truth $y = [0,\ 0,\ 50]$ (two dry, one extreme). Prediction $\hat y = [0,\ 0,\ 0]$
+--- the model simply refuses to predict rain.
+
+$\mathcal L = \frac{1}{3}\big(0 + 0 + (0-50)^2\big) = \frac{2500}{3} = 833$.
+
+Now a model that predicts $\hat y = [2,\ 2,\ 20]$ --- it tries, catching some of the extreme
+but adding false drizzle:
+
+$\mathcal L = \frac{1}{3}\big(4 + 4 + 900\big) = 303$.
+
+The second model is better by MSE. Good. But now make the imbalance realistic --- 998 dry
+pixels and 2 extreme ones. The "always predict zero" model pays only for the 2 extremes,
+while the model that tries pays a small penalty on all 998 dry pixels. Past a certain
+imbalance, \textbf{predicting zero everywhere wins}. This is the entire problem this booklet
+exists to solve.
+\end{worked}
+
+\begin{keyidea}
+Plain MSE on long-tailed rainfall actively teaches the model to ignore heavy rain, because
+the rare heavy pixels contribute almost nothing to the average. Every paper in Part II is,
+at bottom, a different way of refusing to let that happen.
+\end{keyidea}
+
+\section{Gradient descent: turning the knobs}
+The loss depends on the knobs. Calculus gives, for each knob, the \emph{gradient} --- the
+direction that increases the loss. So we step the other way:
+
+\begin{equation}
+\theta \leftarrow \theta - \phi\,\nabla_\theta \mathcal L
+\end{equation}
+
+\begin{symbols}
+\begin{tabular}{@{}ll@{}}
+$\theta$ & all the knobs \\
+$\nabla_\theta \mathcal L$ & the gradient: for each knob, how much the loss would rise if you increased it \\
+$\phi$ & the \emph{learning rate} --- step size, typically a small number like $10^{-4}$ \\
+$\leftarrow$ & "becomes" (assignment, not equality) \\
+\end{tabular}
+\end{symbols}
+
+\begin{plainwords}
+Imagine standing on a foggy hillside wanting to reach the valley. You cannot see the bottom,
+but you can feel which way is downhill under your feet. Take a small step that way. Repeat a
+few hundred thousand times. That is all training is. Too large a step and you leap over the
+valley and oscillate; too small and you never arrive. That trade-off is the learning rate.
+\end{plainwords}
+
+\begin{jargon}
+\textbf{Backpropagation} --- the efficient bookkeeping that computes the gradient for every
+knob in one backward sweep. \textbf{Epoch} --- one full pass through the training data.
+\textbf{Batch / mini-batch} --- the handful of examples used per step (say 32).
+\textbf{Optimizer} --- the exact update rule; \emph{Adam} and \emph{AdamW} are refinements of
+the formula above and are what every paper here uses. \textbf{Converged} --- the loss has
+stopped improving.
+\end{jargon}
+
+\section{Overfitting, and the three data splits}
+A model with millions of knobs can memorise the training data without learning anything
+general. So data is split three ways:
+
+\begin{itemize}[nosep]
+\item \textbf{Training set} --- used to turn the knobs.
+\item \textbf{Validation set} --- never trained on; used to choose design decisions
+      (how many layers, which thresholds).
+\item \textbf{Test set} --- touched once, at the very end, to report honest performance.
+\end{itemize}
+
+\begin{jargon}
+\textbf{Overfitting} --- excellent on training data, poor on new data; memorisation instead
+of understanding. \textbf{Generalisation} --- performing well on data never seen.
+\textbf{Regularisation} --- any technique that discourages memorisation.
+\textbf{Distribution shift} --- test data differing systematically from training data.
+\textbf{Out-of-distribution (OOD)} --- test data of a kind never seen in training.
+\end{jargon}
+
+This matters enormously for our project: our evaluation climates are \emph{disjoint} from
+our training climates. A model that wins on our internal validation but has quietly
+memorised training-region geography will lose on the real leaderboard. Whenever a chapter
+introduces a learned component, ask: \emph{could this memorise the training climate?}
+
+\section{Why "just weight the rare pixels more" is the obvious fix}
+If rare pixels barely affect the average, multiply their contribution:
+\begin{equation}
+\mathcal L = \frac{1}{N}\sum_{i=1}^{N} w_i\,\ell(\hat y_i, y_i)
+\end{equation}
+where $w_i$ is large for heavy-rain pixels. This is called a \textbf{weighted loss}, and
+choosing $w_i$ well is a research topic in itself. Three papers here do it three ways:
+
+\begin{itemize}[nosep]
+\item \textbf{Oya} (Ch.~\ref{ch:oya}) sets $w_i$ = one divided by how common that rain rate is.
+\item \textbf{Leadsee-Precip} (Ch.~\ref{ch:leadsee}) sets $w_i$ from information theory.
+\item \textbf{ReFine} (Ch.~\ref{ch:refine}) \emph{learns} $w_i$ instead of choosing a formula.
+\end{itemize}
+
+\begin{plainwords}
+Weighting is the cheapest possible fix --- often one line of code. It is also the natural
+control experiment: if a complicated expert architecture cannot beat a good weighted loss,
+the architecture is not worth its complexity. Chapter~\ref{ch:dpsformer} is important
+precisely because it shows where weighting stops being enough and architecture becomes
+necessary.
+\end{plainwords}
+
+\section{Curriculum learning}
+Train on easy, common cases first; introduce the rare hard cases gradually. Formally, the
+weight on hard examples is ramped up over training rather than applied from step one.
+
+\begin{plainwords}
+Teach arithmetic before calculus. If you scream about extreme rainfall from the first
+training step, the model has no general notion of rain yet and the loud rare signal
+destabilises it. PA-Net and WADEPre both ramp up; in WADEPre's ablation, removing the ramp
+was the single most damaging change to the loss.
+\end{plainwords}
+
+\section{Fine-tuning, freezing, and transfer}
+Rather than training from scratch you can take a trained model and continue training it on a
+new, smaller, more specific dataset. Often you \textbf{freeze} the early layers --- hold
+those knobs fixed --- and only update the later ones.
+
+\begin{plainwords}
+Early layers learn generic things (edges, gradients, texture). Late layers learn
+task-specific things (this exact rain threshold). Freezing early layers preserves general
+knowledge while the model specialises, and it prevents the small specialist dataset from
+wrecking what was learned from the large one. This is the cheapest possible way to build a
+"heavy-rain expert": take the base model and fine-tune a copy on heavy-rain cases, as
+Chapter~\ref{ch:refine} does.
+\end{plainwords}
+
+\begin{jargon}
+\textbf{Pre-training} --- initial training on a large general dataset.
+\textbf{Fine-tuning} --- subsequent training on a specific one.
+\textbf{Frozen} --- parameters held fixed, not updated.
+\textbf{LoRA} --- a trick for fine-tuning only a small number of extra parameters, used in
+Chapter~\ref{ch:leadsee}.
+\textbf{Teacher forcing} --- during training, feeding a model the true previous value rather
+than its own previous prediction. Convenient, but it creates the train/test mismatch that
+Chapter~\ref{ch:recticast} is entirely about.
+\end{jargon}

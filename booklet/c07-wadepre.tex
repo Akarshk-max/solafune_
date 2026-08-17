@@ -1,0 +1,263 @@
+\chapter{WADEPre --- Split by Scale: Smooth Motion vs. Sharp Detail}\label{ch:wadepre}
+
+\begin{center}\small
+\emph{WADEPre: A Wavelet-based Decomposition Model for Extreme Precipitation Nowcasting with
+Multi-Scale Learning}, arXiv:2602.02096 (2026). \url{https://arxiv.org/abs/2602.02096}
+\end{center}
+
+\noindent A different axis of division: not intensity, not data source, but \emph{spatial
+scale}. One expert handles the large smooth structure, another the sharp small-scale detail.
+
+\section{The problem in one page}
+Three named bottlenecks:
+
+\begin{description}[leftmargin=2.4em]
+\item[C1 --- regression bias.] Under a heavy-tailed distribution, MSE gradients are dominated
+by background pixels, so extreme cores get attenuated. (Our Failure~1.)
+\item[C2 --- spatial localisation failure.] Methods using the Fourier transform to separate
+scales produce ghosting artefacts around sharp storm boundaries.
+\item[C3 --- spectral--physical inconsistency.] If you model frequency bands independently,
+they drift out of agreement and the recombination is physically incoherent.
+\end{description}
+
+\begin{jargon}
+\textbf{Fourier transform} --- decomposes a signal into sine waves of different frequencies.
+Low frequencies = broad smooth variation; high frequencies = fine sharp detail. Its weakness
+here: each sine wave extends across the entire image, so there is no notion of \emph{where} a
+feature is. Reconstructing a sharp local edge requires many waves that also ripple everywhere
+else --- those ripples are the ghosting of C2.
+
+\textbf{Wavelet transform} --- same idea, but the basis functions are localised bumps rather
+than infinite waves. You get both "what scale" and "where," which is exactly what storm
+boundaries need.
+\end{jargon}
+
+\section{The wavelet split, explained}
+A 2-D discrete wavelet transform splits an image into four parts, recursively:
+
+\begin{equation}
+\begin{cases}
+\boldsymbol A^{l}=(L\otimes L)\boldsymbol A^{l-1}\!\downarrow\!2\\
+\boldsymbol D^{l}_{h}=(L\otimes H)\boldsymbol A^{l-1}\!\downarrow\!2\\
+\boldsymbol D^{l}_{v}=(H\otimes L)\boldsymbol A^{l-1}\!\downarrow\!2\\
+\boldsymbol D^{l}_{d}=(H\otimes H)\boldsymbol A^{l-1}\!\downarrow\!2
+\end{cases}
+\end{equation}
+
+\begin{symbols}
+\begin{tabular}{@{}ll@{}}
+$L$ & low-pass filter --- keeps smooth variation, discards detail \\
+$H$ & high-pass filter --- keeps edges and detail, discards the smooth part \\
+$\otimes$ & apply one filter along rows and the other along columns \\
+$\downarrow 2$ & downsample by 2 (keep every other pixel) \\
+$\boldsymbol A^{l}$ & \emph{approximation} at level $l$ --- the blurred storm skeleton \\
+$\boldsymbol D^{l}_{h,v,d}$ & \emph{details}: horizontal, vertical, diagonal edges \\
+$l$ & decomposition level; each level halves the resolution \\
+\end{tabular}
+\end{symbols}
+
+\begin{plainwords}
+Apply a blur filter and an edge filter along each axis, in all four combinations. You get one
+blurred half-size copy (the skeleton) and three edge maps (the texture). Repeat on the blurred
+copy for a coarser level.
+
+Crucially the transform is \emph{lossless and invertible} --- feed $A$ and the three $D$s back
+through the inverse transform (IDWT) and you recover the original exactly. So this is a clean
+division of the image into "big smooth shapes" and "sharp details," with nothing lost, and
+each piece can be handed to its own specialist.
+\end{plainwords}
+
+\begin{keyidea}
+Rain has two physically distinct components. Large-scale advection --- storm systems drifting
+--- is smooth and fairly predictable. Convection --- individual cells erupting and dying --- is
+sharp and nearly stochastic. Forcing one network to model both is why forecasts blur: the
+network compromises between a predictable motion and an unpredictable texture. Split them,
+and each can be modelled on its own terms.
+\end{keyidea}
+
+\section{The architecture}
+\begin{figure}[h]\centering
+\begin{tikzpicture}[node distance=4mm and 8mm]
+\node[data] (in) {radar frames\\\shape{6$\times$128$\times$128}};
+\node[block, right=of in] (dwt) {2-D DWT};
+\node[expert, above right=5mm and 9mm of dwt] (a) {\textbf{A-Net}\\low frequency\\smooth advection};
+\node[expert, below right=5mm and 9mm of dwt] (d) {\textbf{D-Net}\\high frequency\\sharp convection};
+\node[block, right=34mm of dwt] (ref) {\textbf{Refiner}\\$f_{KC}$ + $f_{DC}$};
+\node[data, right=of ref] (out) {$\boldsymbol Y_{\text{pred}}$\\6 future frames};
+\draw[arr] (in)--(dwt);
+\draw[arr] (dwt)-- node[note,above]{$\boldsymbol A$} (a);
+\draw[arr] (dwt)-- node[note,below]{$\boldsymbol D$} (d);
+\draw[arr] (a)--(ref); \draw[arr] (d)--(ref); \draw[arr] (ref)--(out);
+\node[loss, below=7mm of ref] (l) {$\mathcal L_{\text{pred}} + w(t)\mathcal L_A + \lambda_D\mathcal L_D + \lambda_M\mathcal L_{\text{Mixed}}$};
+\draw[arr,dashed] (out)--(l);
+\end{tikzpicture}
+\caption{WADEPre. Two experts by frequency band, plus a refiner that re-imposes physical
+consistency between them.}
+\end{figure}
+
+Data: SEVIR (US radar, 384\,km) and Shanghai radar (501\,km), both resized to $128\times128$,
+6 input frames predicting 6 output frames.
+
+\subsection{A-Net: the smooth-motion expert}
+\begin{align}
+\boldsymbol Z_{\text{enc}}&=\mathrm{Conv2d}(\boldsymbol A_{\text{seq}}), \qquad
+\boldsymbol Z_{\text{inj}}=\mathrm{Conv3d}(\boldsymbol A_{\text{seq}})\\
+\boldsymbol Z_{k}&=\mathrm{DilatedResNet}(\boldsymbol Z_{k-1},\,d_{k}),\qquad d_{k}=2^{k}\\
+\boldsymbol Z_{k+1}&=\mathrm{MLP}(\boldsymbol Z_{k})+\boldsymbol Z_{k}
+\end{align}
+
+\begin{jargon}
+\textbf{Dilated convolution} --- a convolution whose window has gaps. A $3\times3$ kernel with
+dilation 4 samples pixels 4 apart, covering a $9\times9$ area at the cost of 9 weights. With
+$d_k = 2^k$ the receptive field doubles per layer, so a few layers see the whole map. Ideal
+for tracking large-scale motion cheaply.
+\end{jargon}
+
+Reconstruction uses a neat trick:
+\begin{equation}
+\boldsymbol Y_A=\mathrm{IDWT}\big(\boldsymbol A_{\text{pred}},\ \mathrm{Repeat}(\boldsymbol D_{\text{last}},T)\big)
+\end{equation}
+
+\begin{plainwords}
+A-Net only predicts the smooth part. To turn that back into an image it needs detail
+coefficients too --- so it reuses the \emph{last observed} details, frozen, for every future
+frame. The reasoning: A-Net is not responsible for texture, so rather than inventing texture
+(which would blur) or leaving it blank (which would look wrong), it borrows the most recent
+real texture. D-Net does the mirror image, holding the approximation fixed and predicting
+details.
+\end{plainwords}
+
+\subsection{D-Net: the sharp-detail expert}
+Detail coefficients from all levels are projected by a shared MLP, exchanged across scales via
+a feature pyramid (fine texture informs coarse levels; coarse structure guides fine
+evolution), then refined:
+\begin{equation}
+\boldsymbol V^{l}_{\text{IDR}}=\boldsymbol V^{l}_{\text{FPN}}+\mathrm{IDR}(\boldsymbol V^{l}_{\text{FPN}})
+\end{equation}
+a residual correction (Chapter~\ref{ch:arch}) that repairs high-frequency boundaries lost
+during downsampling.
+
+\subsection{The Refiner: repairing the seam}
+\begin{equation}
+\boldsymbol Y_{\text{pred}}=\boldsymbol Y_{AD}
++\mathrm{Conv2D}\big([\,f_{KC}(\boldsymbol Y_A,\boldsymbol Y_D),\
+f_{DC}(\boldsymbol Y_{AD}-\boldsymbol X_{\text{last}})\,]\big)
+\end{equation}
+
+\begin{symbols}
+\begin{tabular}{@{}ll@{}}
+$\boldsymbol Y_A$ & A-Net's reconstruction (smooth part right, texture borrowed) \\
+$\boldsymbol Y_D$ & D-Net's reconstruction (texture right, structure borrowed) \\
+$\boldsymbol Y_{AD}$ & the direct combination of both branches' coefficients \\
+$f_{KC}$ & \emph{kinematic coupling} --- anchors convective cells onto the motion skeleton \\
+$f_{DC}$ & \emph{drift correction} --- compares against the last observation \\
+$\boldsymbol X_{\text{last}}$ & the most recent observed frame \\
+$[\cdot,\cdot]$ & concatenation \\
+outer $+$ & residual: the refiner predicts a correction, not the whole field \\
+\end{tabular}
+\end{symbols}
+
+\begin{plainwords}
+Splitting creates a seam. The two experts worked independently, so D-Net may place a sharp
+convective cell where A-Net put no storm at all --- physically nonsense. $f_{KC}$ fixes that
+by tying detail to structure.
+
+$f_{DC}$ enforces inertia: it looks at how far the prediction has moved from the last real
+observation and damps implausible jumps. Weather has momentum; it does not teleport.
+
+The general lesson generalises beyond wavelets: \textbf{any architecture that divides a task
+must budget for a module that repairs the division}. DPSformer's offset fusion, PA-Net's
+re-normalised gate weights, and this Refiner are all the same idea.
+\end{plainwords}
+
+\section{The loss and the curriculum}
+\begin{align}
+\mathcal L_{\text{total}}&=\mathcal L_{\text{pred}}+w(t)\,\mathcal L_A+\lambda_D\mathcal L_D+\lambda_{\text{Mixed}}\mathcal L_{\text{Mixed}}\\
+\mathcal L_A&=1-\mathrm{ZNCC}(\boldsymbol A_{\text{pred}},\boldsymbol A_{\text{target}})\\
+w(t)&=\max(1-t/T_{\text{decay}},\ \lambda_{\min})\\
+\mathcal L_D&=\sum_{l}2^{-l}\,\mathrm{MSE}(\boldsymbol D^l_{\text{pred}},\boldsymbol D^l_{\text{target}})\\
+\mathcal L_{\text{Mixed}}&=\mathrm{MSE}\Big(\tfrac{\boldsymbol Y_A+\boldsymbol Y_D+\boldsymbol Y_{AD}}{3},\ \boldsymbol Y_{\text{target}}\Big)
+\end{align}
+
+\begin{symbols}
+\begin{tabular}{@{}ll@{}}
+ZNCC & zero-normalised cross-correlation: measures whether two patterns have the same
+\emph{shape}, ignoring overall brightness \\
+$w(t)$ & a weight that starts at 1 and decays linearly with training step $t$ to a floor $\lambda_{\min}$ \\
+$T_{\text{decay}}$ & how many steps the decay takes \\
+$2^{-l}$ & each coarser wavelet level gets half the weight of the previous \\
+$\mathcal L_{\text{Mixed}}$ & forces all three reconstructions to agree with the truth \\
+\end{tabular}
+\end{symbols}
+
+\begin{plainwords}
+$w(t)$ is the curriculum, and it runs the opposite way to PA-Net's. Early in training it is
+large, so the model concentrates on getting the smooth structure right. As training proceeds
+it decays, shifting attention to fine detail. Coarse first, fine later --- learn where the
+storm is before learning what its edges look like.
+
+The $2^{-l}$ weighting in $\mathcal L_D$ says: trust coarser detail levels more. The finest
+wavelet level is mostly sensor noise, and fitting noise is harmful, so its influence is
+deliberately halved at each step.
+\end{plainwords}
+
+\section{Results}
+SEVIR, averaged over 6 lead times:
+
+\begin{center}\small
+\begin{tabular}{@{}lrrrrr@{}}
+\toprule
+Model & CSI-M $\uparrow$ & CSI-181 $\uparrow$ & CSI-219 $\uparrow$ & RMSE $\downarrow$ & SSIM $\uparrow$ \\
+\midrule
+ConvLSTM & 0.3560 & 0.1551 & 0.0413 & 1.2908 & 0.7173 \\
+SimVP & 0.3912 & 0.2034 & 0.0731 & 1.2447 & 0.6686 \\
+EarthFarseer & 0.3941 & 0.2036 & 0.0650 & \textbf{1.2381} & 0.5451 \\
+AlphaPre (Fourier-based) & 0.4089 & 0.2245 & 0.0823 & 1.2070 & 0.7490 \\
+\textbf{WADEPre} & \textbf{0.4164} & \textbf{0.2385} & \textbf{0.1159} & 1.2323 & \textbf{0.7548} \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\begin{plainwords}
+CSI-219 is the most extreme threshold: $0.0823 \to 0.1159$, a 41\% relative improvement.
+
+Now notice the RMSE column. WADEPre's RMSE (1.2323) is \emph{worse} than AlphaPre's (1.2070),
+and worse than EarthFarseer's. The authors explain this is the double penalty: their forecasts
+are sharp, so slight misplacement is punished twice, while a blurry forecast keeps RMSE low.
+
+This is exactly the point from Chapter~\ref{ch:metrics}. A model that improves extreme CSI by
+41\% while worsening RMSE has made real progress. If we judge our own experiments by RMSE we
+will systematically reject the changes we most need.
+\end{plainwords}
+
+Ablations:
+\begin{center}\small
+\begin{tabular}{@{}lrrr@{}}
+\toprule
+Variant & CSI-M & CSI-219 & Comment \\
+\midrule
+Without A-Net & 0.1909 & 0.0040 & catastrophic --- structure is prerequisite \\
+Without D-Net & 0.3660 & 0.0807 & extremes suffer \\
+Without Refiner & 0.3629 & 0.0634 & spectral ringing at seams \\
+Without curriculum $w(t)$ & 0.3830 & 0.0928 & largest loss-side drop \\
+\textbf{Full} & \textbf{0.4164} & \textbf{0.1159} & --- \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\begin{lesson}
+The scale split itself is of limited use to us --- it is designed around advection, and we have
+established that motion at our grid scale is negligible. But three findings generalise.
+
+\textbf{1. Budget for a seam-repair module.} Removing the Refiner cost more than removing
+D-Net. Any binned-expert design of ours will have discontinuities at the bin boundaries --- a
+pixel just above and just below a threshold handled by different experts --- and we should
+expect to need a blending layer, and to ablate it.
+
+\textbf{2. Curricula matter more than expected.} Removing $w(t)$ was the single most damaging
+loss change. Whatever schedule we choose, ramping into the hard regime beats starting there.
+
+\textbf{3. Accept worse RMSE.} They publish a worse RMSE alongside a 41\% extreme-CSI gain and
+are right to. We should decide \emph{now} that CSI at heavy thresholds is our criterion, so we
+are not later tempted by an RMSE improvement that is really peak-shaving.
+\end{lesson}

@@ -1,0 +1,111 @@
+\documentclass[main.tex]{subfiles}
+\begin{document}
+
+\chapter{Cross-Paper Synthesis: The Patterns}\label{ch:synthesis}
+
+\section{The canonical pipeline shared by all eleven papers}
+Stripped of vocabulary, every paper implements the same five-stage skeleton. This is the
+pattern the survey was meant to reveal.
+
+\begin{figure}[h]\centering
+\begin{tikzpicture}[node distance=4mm and 7mm]
+\node[data] (in) {\textbf{1. Inputs}\\multi-channel fields};
+\node[block, right=of in] (enc) {\textbf{2. Shared encoder}\\context features};
+\node[gate, right=of enc] (split) {\textbf{3. Split}\\intensity / band /\\stage / modality};
+\node[expert, above right=4mm and 8mm of split] (eA) {Expert: head\\(light rain)};
+\node[expert, right=8mm of split] (eB) {Expert: mid};
+\node[expert, below right=4mm and 8mm of split] (eC) {Expert: tail\\(heavy/extreme)};
+\node[block, right=26mm of split] (fuse) {\textbf{4. Fuse/refine}\\(weights or refiner)};
+\node[data, right=of fuse] (out) {\textbf{5. Output}\\+ tail-aware loss};
+\draw[arr] (in)--(enc); \draw[arr] (enc)--(split);
+\draw[arr] (split)--(eA); \draw[arr] (split)--(eB); \draw[arr] (split)--(eC);
+\draw[arr] (eA)--(fuse); \draw[arr] (eB)--(fuse); \draw[arr] (eC)--(fuse);
+\draw[arr] (fuse)--(out);
+\end{tikzpicture}
+\caption{The universal skeleton. Papers differ only in \emph{what defines the split} and
+\emph{whether the split is learned or hard-wired}.}
+\end{figure}
+
+\section{Comparative table of complete pipelines}
+{\footnotesize
+\begin{longtable}{@{}p{1.9cm}p{2.5cm}p{2.4cm}p{2.6cm}p{3.2cm}@{}}
+\toprule
+Paper & Input $\to$ target & Split mechanism & Loss & Headline tail result \\
+\midrule
+\endhead
+PA-Net & ERA5 15 ch $\to$ 5 rain classes & \#experts per token from intensity thresholds & Soft Dice + equity + entropy + curriculum & rainstorm IoU $+10.8$ over TAU \\
+KG-AMoE & 19 vars, 6 physical groups $\to$ rate & soft router over 16 diverse MLPs & MSE + weight-diversity & MAE 0.212 vs 0.309 plain MoE \\
+MP-MoE & GFS feats $\to$ gauge rain & softmax gate over NWP members & $(1{-}\lambda)$MSE $+\lambda$ MP-distance & CSI-M 0.216 vs 0.121 \\
+DPSformer & TIGGE 27 ch $\to$ 6 classes & hard dual branch (+ full-res heavy branch) & Dice(heavy only) + WCE/BLV + LA & CSI@50mm 0.067 vs 0.050 \\
+Oya & GEO VIS/NIR/IR $\to$ GPM CORRA & detect $\times$ conditional log-rate & weighted BCE; $L_2$ w/ LDS & CSI 0.521 $>$ IMERG Final 0.414 \\
+Leadsee & 69 ch circulation $\to$ CMORPH & none (loss only, 92 bins) & $W_i\propto[-\log P]^2$ MSE & TS 0.185 / FSS 0.570 @25mm \\
+WADEPre & radar $\to$ radar & wavelet band (A-Net/D-Net) & MSE + ZNCC + level-weighted + mixed & CSI-219 $+41\%$ \\
+RectiCast & radar $\to$ radar & backbone / rectifier / generator & flow matching $\times3$ & CSI 0.327 vs 0.311 \\
+ReFine & generic TS & training phases & meta-learned weights; extreme fine-tune & 4--20\% RMSE on extremes \\
+VMU-Diff & radar+sat $\to$ rain & coarse mean / diffusion refine & MSE + diffusion & $\sim$5--15\% CRPS \\
+Spatial MoE & weather fields & location-dependent sparse gate & self-supervised routing loss & SOTA medium-range \\
+\bottomrule
+\end{longtable}
+}
+
+\section{Seven patterns that recur}
+\begin{enumerate}[leftmargin=1.5em]
+\item \textbf{Capacity should track importance, not frequency.} Stated explicitly by PA-Net,
+  implicitly by every other paper. This is the thesis of the whole field.
+\item \textbf{Representation beats calibration.} DPSformer's central result: naive transfer of
+  CV long-tail methods (focal, logit adjustment, resampling) gives \emph{zero or negative}
+  gains, while a dedicated heavy-rain feature branch works. Loss-only fixes are the floor,
+  not the ceiling.
+\item \textbf{Thresholds come from the empirical CDF.} PA-Net (75th/95th percentile),
+  Leadsee (92 adaptive bins), ReFine (95th percentile), Oya (LDS kernel density). Nobody
+  guesses cutoffs --- consistent with our own rule to derive hyperparameters from the data.
+\item \textbf{Correctors predict residuals, conditioned on degradation level.} RectiCast's
+  ablation proves residual targets beat absolute targets, and conditioning on ``how
+  degraded'' (segment index) is what makes the correction well-posed.
+\item \textbf{Every split needs a fusion repair step.} WADEPre's Refiner, DPSformer's
+  adaptive offset fusion, PA-Net's renormalized gate weights. Splitting creates seams;
+  budget a module for them.
+\item \textbf{Curricula run coarse$\to$fine / common$\to$rare.} PA-Net ramps $\eta,\alpha_w$
+  from zero; WADEPre anneals $w(t)$ (its single largest loss ablation); ReFine fine-tunes on
+  extremes last. Nobody starts on the tail.
+\item \textbf{Isolated tail training overfits.} ReFine's data-composition ablation
+  (extreme-only training is worse than mixed) and Leadsee's drizzle overestimation are two
+  faces of the same failure. Experts must retain contact with the full distribution.
+\end{enumerate}
+
+\section{Ranked by similarity to our problem}
+\begin{enumerate}[leftmargin=1.5em]
+\item \textbf{Oya} --- same sensors (GEO IR/VIS), same target (GPM radar), same sparse-swath
+  masked supervision, same long tail. Read first; its LDS ablation ($+0.057$ CSI at extremes,
+  free) is the single highest value-per-line change available to us.
+\item \textbf{DPSformer} --- same job (a model correcting a base precipitation field under a
+  long tail), and it supplies the diagnosis (features, not calibration) plus a per-branch
+  loss recipe that is directly a bin-expert design.
+\item \textbf{PA-Net} --- the intensity-routing idea in its purest form; take the
+  threshold-from-CDF budget mechanism and the router regularizers, note that it needs an
+  intensity \emph{prior} at inference.
+\item \textbf{Leadsee-Precip} --- the loss-only control experiment we should run before
+  building anything.
+\item \textbf{RectiCast / ReFine} --- methodology guardrails for training correctors
+  (residual targets, predicted-not-true inputs, don't isolate the tail).
+\item \textbf{Huayu, MP-MoE, WADEPre, KG-AMoE, VMU-Diff, Spatial MoE} --- pattern breadth;
+  useful analogies, weaker direct transfer.
+\end{enumerate}
+
+\section{What this implies for the mid/high/very-high expert design}
+The literature supports the plan but narrows it sharply:
+\begin{itemize}[leftmargin=1.5em]
+\item Gate on the \emph{base model's predicted} intensity, never on ground-truth bins
+  (RectiCast), and use hard, CDF-derived thresholds rather than a learned gate (PA-Net's
+  budget is hard; only expert identity is learned) --- learned gates are the component most
+  likely to overfit training climate, which is our binding constraint.
+\item Make each expert predict a \emph{residual} on top of the base prediction, with a
+  Dice/CSI-style loss restricted to its own bin (DPSformer), while still seeing neighbouring
+  bins during training (ReFine).
+\item Add a light fusion/blend layer across bin boundaries and ablate it (WADEPre).
+\item Establish the loss-only baselines first --- LDS (Oya) and information-balance weights
+  (Leadsee) --- because if a one-line loss change captures most of the tail gain, the expert
+  architecture must beat it on \emph{transfer}, not just CV, to be worth adopting.
+\end{itemize}
+
+\end{document}

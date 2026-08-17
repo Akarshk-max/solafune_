@@ -1,0 +1,506 @@
+\documentclass[11pt,a4paper]{article}
+\usepackage[margin=1in]{geometry}
+\usepackage{amsmath,amssymb,bm}
+\usepackage{graphicx}
+\usepackage{hyperref}
+\usepackage{xcolor}
+\usepackage{tcolorbox}
+\usepackage{enumitem}
+
+\newtcolorbox{plainbox}[1]{colback=blue!4,colframe=blue!40!black,title={#1}}
+
+\title{\textbf{The Convolutional LSTM (ConvLSTM), Explained From Zero}\\
+\large Every equation, every symbol, every plus and multiply --- in plain words}
+\author{Prepared for a complete beginner}
+\date{\today}
+
+\begin{document}
+\maketitle
+\tableofcontents
+\newpage
+
+%=====================================================
+\section{The Big Picture: What Problem Are We Solving?}
+%=====================================================
+
+Imagine you have a \emph{movie} --- a sequence of images over time. For example,
+satellite pictures of clouds taken every 30 minutes. You want to predict the
+\emph{next} frame, or something about the future (e.g., where it will rain).
+
+Two classic tools each solve half the problem:
+
+\begin{itemize}
+  \item A \textbf{CNN} (Convolutional Neural Network) understands \emph{space}:
+  it looks at small patches of an image and detects local patterns (edges, blobs,
+  cloud shapes). But it has no memory of the past.
+  \item An \textbf{LSTM} (Long Short-Term Memory network) understands \emph{time}:
+  it reads a sequence step by step and remembers important things. But the
+  classic LSTM works on flat vectors, so it throws away the 2-D layout of an image.
+\end{itemize}
+
+The \textbf{ConvLSTM} (Shi et al., 2015, ``Convolutional LSTM Network: A Machine
+Learning Approach for Precipitation Nowcasting'') merges the two: it is an LSTM
+whose internal computations are \emph{convolutions over images} instead of
+matrix multiplications over vectors. Its ``memory'' is itself an image (a grid
+of numbers), so it remembers \emph{what} happened and \emph{where}.
+
+%=====================================================
+\section{Building Block 0: The Ingredients}
+%=====================================================
+
+\subsection{Tensors (just multi-dimensional grids of numbers)}
+\begin{itemize}
+  \item A \textbf{scalar} is one number: $3.7$.
+  \item A \textbf{vector} is a list: $[1.2,\, -0.5,\, 3.0]$.
+  \item A \textbf{matrix} is a table of numbers, size (rows $\times$ columns).
+  \item An \textbf{image tensor} has shape $C \times H \times W$:
+  $C$ channels (e.g., 3 for RGB, or 64 ``feature maps''), height $H$, width $W$ in pixels.
+  \item A \textbf{video tensor} adds time: $T \times C \times H \times W$, where
+  $T$ is the number of frames.
+\end{itemize}
+
+\subsection{The two kinds of multiplication you must not confuse}
+
+\begin{plainbox}{Crucial distinction}
+\begin{itemize}
+  \item \textbf{Matrix multiplication} $W x$: every output number is a weighted
+  sum of \emph{all} input numbers. Used in ordinary (``fully connected'') layers
+  and the classic LSTM.
+  \item \textbf{Elementwise (Hadamard) product} $a \circ b$: multiply matching
+  entries only. If $a = [1,2,3]$ and $b=[10,20,30]$ then
+  $a \circ b = [10, 40, 90]$. The symbol is a small circle ``$\circ$'' (some
+  papers write $\odot$). This is how LSTMs implement \emph{gating}: multiplying
+  by a number between 0 and 1 acts like a volume knob --- 0 mutes, 1 passes
+  everything through.
+  \item \textbf{Convolution} $W * X$: explained next. The star ``$*$'' means
+  convolution, \emph{not} ordinary multiplication.
+\end{itemize}
+\end{plainbox}
+
+\subsection{Convolution ($*$), in plain words}
+
+A convolution slides a small window of weights (a \textbf{kernel} or
+\textbf{filter}, e.g.\ $3\times 3$ numbers) across the image. At every position it:
+\begin{enumerate}
+  \item takes the $3\times3$ patch of the image under the window,
+  \item multiplies each of the 9 image numbers by the matching kernel number,
+  \item adds those 9 products up into a single output number.
+\end{enumerate}
+Sliding across the whole image produces a new image (a \textbf{feature map}).
+Formally, for a single input channel:
+\begin{equation}
+  (W * X)[i,j] \;=\; \sum_{u=-k}^{k}\sum_{v=-k}^{k} W[u,v]\; X[i+u,\; j+v] .
+\end{equation}
+Reading this aloud: \emph{the output at pixel $(i,j)$ equals the sum, over the
+small window offsets $u$ and $v$, of (kernel weight at that offset) times
+(image value at the shifted position)}. The two $\Sigma$ signs just mean ``add
+up over all rows and columns of the window.'' With multiple input channels, you
+also sum over channels; with multiple output channels, you have one kernel per
+output map. \textbf{Padding} (adding a border of zeros) keeps the output the
+same size as the input --- ConvLSTMs use ``same'' padding so the hidden state
+stays image-shaped.
+
+Why convolution is a good idea: the same small kernel is reused everywhere
+(few parameters, translation-friendly), and each output pixel depends only on
+its neighborhood (locality) --- perfect for images where nearby pixels are related.
+
+\subsection{The squashing functions: $\sigma$ and $\tanh$}
+
+Neural nets insert \emph{nonlinear} functions so they can model curves, not just
+straight lines. LSTMs use two:
+
+\paragraph{Sigmoid $\sigma$ (the gate function).}
+\begin{equation}
+  \sigma(x) = \frac{1}{1 + e^{-x}}
+\end{equation}
+In words: take $x$, flip its sign, raise Euler's number $e \approx 2.718$ to
+that power, add 1, and divide 1 by the result. The output is \emph{always
+between 0 and 1}: large positive $x \to$ nearly 1, large negative $x \to$
+nearly 0, and $\sigma(0)=0.5$. Because it outputs 0-to-1, it is the perfect
+\textbf{volume knob} for gates: the network learns to output ``how much should
+pass through'' as a soft percentage.
+
+\paragraph{Hyperbolic tangent $\tanh$ (the content function).}
+\begin{equation}
+  \tanh(x) = \frac{e^{x} - e^{-x}}{e^{x} + e^{-x}}
+\end{equation}
+In words: it is a stretched sigmoid whose output lies between $-1$ and $+1$.
+It is used for the actual \emph{content} being stored or emitted, because
+content should be allowed to be negative (``push down'') as well as positive
+(``push up''), and keeping it bounded stops the memory from exploding.
+
+%=====================================================
+\section{Building Block 1: The Ordinary (Fully Connected) LSTM}
+%=====================================================
+
+Before ConvLSTM, understand the plain LSTM, because ConvLSTM is the same
+machine with one operation swapped.
+
+\subsection{The cast of characters}
+At each time step $t$ the LSTM holds:
+\begin{itemize}
+  \item $x_t$ --- the \textbf{input} at time $t$ (a vector).
+  \item $h_t$ --- the \textbf{hidden state}: the LSTM's ``working memory'' /
+  its public output at time $t$.
+  \item $c_t$ --- the \textbf{cell state}: the long-term memory conveyor belt.
+  It flows from step to step with only gentle, gated edits, which is what lets
+  LSTMs remember things over long stretches.
+  \item Three \textbf{gates}, each a vector of numbers in $(0,1)$ produced by a
+  sigmoid: forget gate $f_t$, input gate $i_t$, output gate $o_t$.
+  \item Weight matrices $W_{\ast}$ and bias vectors $b_{\ast}$ --- the learnable
+  parameters (the ``knobs'' training adjusts).
+\end{itemize}
+
+\subsection{The five LSTM equations, one by one}
+
+\paragraph{1. Forget gate --- ``what old memory should I erase?''}
+\begin{equation}
+  f_t = \sigma\!\big( W_{xf}\, x_t + W_{hf}\, h_{t-1} + b_f \big)
+\end{equation}
+Word by word: multiply the current input $x_t$ by weight matrix $W_{xf}$
+(``how does the input influence forgetting?''); multiply the previous hidden
+state $h_{t-1}$ by $W_{hf}$ (``how does what I was just thinking influence
+forgetting?''); \emph{add} the two results together with a bias vector $b_f$
+(a learnable baseline offset --- it lets the gate default toward open or closed
+even with zero input); then squash every entry through the sigmoid so each
+entry becomes a 0-to-1 knob. Entry $=1$: keep that memory slot fully.
+Entry $=0$: wipe it.
+
+\paragraph{2. Input gate --- ``how much new information should I write?''}
+\begin{equation}
+  i_t = \sigma\!\big( W_{xi}\, x_t + W_{hi}\, h_{t-1} + b_i \big)
+\end{equation}
+Structurally identical to the forget gate (its own separate weights though!).
+It decides, per memory slot, how much of the freshly proposed content
+(next equation) is actually written into memory.
+
+\paragraph{3. Candidate content --- ``what new information is on offer?''}
+\begin{equation}
+  \tilde{c}_t = \tanh\!\big( W_{xc}\, x_t + W_{hc}\, h_{t-1} + b_c \big)
+\end{equation}
+Same weighted-sum-plus-bias pattern, but squashed by $\tanh$ (range $-1$ to $1$)
+because this is \emph{content}, not a knob. Think of $\tilde{c}_t$ as a draft
+of what \emph{could} be stored.
+
+\paragraph{4. Memory update --- the heart of the LSTM.}
+\begin{equation}
+  c_t = f_t \circ c_{t-1} \;+\; i_t \circ \tilde{c}_t
+\end{equation}
+Read it as a sentence: \emph{new memory $=$ (forget knob $\times$ old memory)
+$+$ (write knob $\times$ proposed content)}, where both multiplications are
+elementwise --- each memory slot has its own private forget knob and write knob.
+The plus sign is the magic: because the old memory is carried forward
+\emph{additively} (not pushed through yet another squashing matrix), gradients
+during training can flow far back in time without vanishing. This additive
+``conveyor belt'' is why LSTMs beat plain RNNs at long-range memory.
+
+\paragraph{5. Output --- ``what do I reveal right now?''}
+\begin{equation}
+  o_t = \sigma\!\big( W_{xo}\, x_t + W_{ho}\, h_{t-1} + b_o \big), \qquad
+  h_t = o_t \circ \tanh(c_t)
+\end{equation}
+First compute the output gate $o_t$ (another 0-to-1 knob vector). Then squash
+the memory $c_t$ with $\tanh$ (to keep it in a tame $-1..1$ range) and multiply
+elementwise by $o_t$: the LSTM can hold information privately in $c_t$ while
+choosing to expose only part of it in $h_t$.
+
+\subsection{The problem with this for images}
+$W_{xf}\,x_t$ is a full matrix multiplication: to use it on an image you must
+flatten the image into one long vector, so a $100\times100$ image becomes a
+10{,}000-number vector, the weight matrices become enormous, and --- worse ---
+the notion of ``nearby pixels'' is destroyed. Enter ConvLSTM.
+
+%=====================================================
+\section{The ConvLSTM}
+%=====================================================
+
+\subsection{The one-line idea}
+\begin{plainbox}{ConvLSTM in one sentence}
+Take the five LSTM equations and replace every matrix multiplication
+$W\,x$ with a convolution $W * X$; every state ($X_t$, $H_t$, $C_t$, and every
+gate) becomes an \emph{image-shaped tensor} of size $C\times H\times W$ instead
+of a flat vector.
+\end{plainbox}
+
+Now the memory $C_t$ is literally a stack of feature maps: a grid where each
+location remembers what has been happening \emph{at and around that spot}.
+
+\subsection{The full ConvLSTM forward pass, equation by equation}
+
+Notation: capital letters ($X_t, H_t, C_t$) are 3-D tensors
+(channels $\times$ height $\times$ width); ``$*$'' is convolution;
+``$\circ$'' is elementwise product; each $W_{\ast\ast}$ is a bank of small
+convolution kernels (e.g., $5\times5$); each bias $b_\ast$ is one number per
+channel, broadcast over all pixels.
+
+\paragraph{Step 1: Input gate.}
+\begin{equation}
+  I_t = \sigma\!\big( W_{xi} * X_t \;+\; W_{hi} * H_{t-1} \;+\; W_{ci} \circ C_{t-1} \;+\; b_i \big)
+\end{equation}
+Decoding every term:
+\begin{itemize}
+  \item $W_{xi} * X_t$: convolve the current input frame with learned kernels
+  --- ``what does the new frame, viewed through local pattern detectors, suggest
+  about writing to memory \emph{here}?''
+  \item $W_{hi} * H_{t-1}$: convolve the previous hidden state --- ``what does
+  my recent working memory of this neighborhood suggest?'' Because this is a
+  convolution, each pixel's gate also sees its \emph{neighbors'} past state ---
+  this is how motion can be captured: a cloud at pixel $(i,j-1)$ last step can
+  influence the gate at $(i,j)$ now.
+  \item $W_{ci} \circ C_{t-1}$: a \textbf{peephole connection} --- the gate gets
+  to ``peek'' directly at the current long-term memory. Note it is
+  \emph{elementwise} ($\circ$), not a convolution: $W_{ci}$ is just one learned
+  number per channel-and-position that scales the memory value. Peepholes let
+  gates react to how full the memory already is. (Many modern implementations,
+  including PyTorch-style ones, drop the peephole terms; the equations then
+  simply lose the $W_{c\ast}\circ C$ pieces.)
+  \item $+\, b_i$: add the learnable per-channel offset.
+  \item $\sigma(\cdot)$: squash everything to $(0,1)$, giving one write-knob
+  \emph{per channel per pixel}.
+\end{itemize}
+
+\paragraph{Step 2: Forget gate.}
+\begin{equation}
+  F_t = \sigma\!\big( W_{xf} * X_t + W_{hf} * H_{t-1} + W_{cf} \circ C_{t-1} + b_f \big)
+\end{equation}
+Same anatomy as the input gate with its own weights: a 0-to-1 erase-knob at
+every pixel and channel. In the rain example: if a storm cell has moved away
+from a location, the forget gate there can dial toward 0 and clear that spot's
+memory.
+
+\paragraph{Step 3: Candidate content and memory update.}
+\begin{align}
+  \tilde{C}_t &= \tanh\!\big( W_{xc} * X_t + W_{hc} * H_{t-1} + b_c \big) \\[2pt]
+  C_t &= F_t \circ C_{t-1} \;+\; I_t \circ \tilde{C}_t
+\end{align}
+First line: the proposed new content, a $-1..1$ feature map computed from the
+current frame and the previous hidden state (no peephole here, by convention).
+Second line, spoken aloud: \emph{at every pixel and channel independently,
+new memory $=$ forget-knob $\times$ old memory $+$ write-knob $\times$ proposed
+content.} Both products are elementwise, and the $+$ is the same additive
+conveyor belt as before --- now a conveyor belt of \emph{maps}.
+
+\paragraph{Step 4: Output gate and hidden state.}
+\begin{align}
+  O_t &= \sigma\!\big( W_{xo} * X_t + W_{ho} * H_{t-1} + W_{co} \circ C_{t}\; + b_o \big) \\[2pt]
+  H_t &= O_t \circ \tanh(C_t)
+\end{align}
+The output gate peeks at the \emph{already-updated} memory $C_t$ (note the
+subscript $t$, not $t-1$ --- the only gate that does this). Then the hidden
+state is: squash the memory to $-1..1$ with $\tanh$, and let the output knob
+decide, pixel by pixel, how much to reveal. $H_t$ is what gets passed to the
+next time step and to the next layer.
+
+\subsection{What one full forward pass over a video looks like}
+Given frames $X_1, X_2, \dots, X_T$:
+\begin{enumerate}
+  \item Initialize $H_0$ and $C_0$ as all-zeros tensors (nothing remembered yet).
+  \item For $t = 1$ to $T$: run Steps 1--4 above, feeding in $X_t$, $H_{t-1}$,
+  $C_{t-1}$, obtaining $H_t$, $C_t$. \textbf{The same kernels are reused at every
+  time step} --- that is what makes it recurrent.
+  \item Use the outputs: either the last $H_T$ (a summary of the whole clip) or
+  the full sequence $H_1..H_T$, fed into further layers (another ConvLSTM,
+  a plain conv layer producing the prediction map, etc.).
+\end{enumerate}
+
+\subsection{Implementation trick: one big convolution}
+Real code does not run eight separate convolutions. It concatenates $X_t$ and
+$H_{t-1}$ along the channel axis and applies \emph{one} convolution with
+$4\times C_{\text{hidden}}$ output channels, then splits the result into four
+chunks $A_i, A_f, A_{\tilde c}, A_o$:
+\begin{equation}
+  [A_i;\,A_f;\,A_{\tilde c};\,A_o] = W * [X_t;\,H_{t-1}] + b,
+  \quad
+  I_t=\sigma(A_i),\; F_t=\sigma(A_f),\; \tilde C_t=\tanh(A_{\tilde c}),\; O_t=\sigma(A_o).
+\end{equation}
+Mathematically identical (a conv over concatenated inputs equals the sum of
+convs over each input), just faster.
+
+\subsection{Hyperparameters in plain words}
+\begin{itemize}
+  \item \textbf{Kernel size} (e.g.\ $3\times3$, $5\times5$): the radius of
+  ``neighborhood gossip'' per step. Bigger kernels let faster motion be tracked
+  in a single step.
+  \item \textbf{Hidden channels}: how many parallel feature maps the memory
+  holds --- the width of the memory.
+  \item \textbf{Number of stacked layers}: layer 2 takes layer 1's $H_t$
+  sequence as its input, building more abstract spatio-temporal features.
+  \item \textbf{Forget-gate bias init}: $b_f$ is often initialized to $+1$ so
+  early in training $\sigma(\approx 1)\approx 0.73$ and the network defaults to
+  remembering, which stabilizes learning.
+\end{itemize}
+
+\subsection{Encoder--forecaster: how Shi et al.\ predicted future radar frames}
+Two stacks of ConvLSTMs: the \textbf{encoder} reads the observed frames and
+compresses them into its final states $(H,C)$; those states are copied in to
+initialize the \textbf{forecaster}, which unrolls forward with no (or its own
+previous) input, emitting one predicted hidden map per future step; a final
+$1\times1$ convolution turns each hidden map into a predicted image. Training
+minimizes a loss (e.g., cross-entropy or mean-squared error) between predicted
+and true future frames, and backpropagation-through-time adjusts every kernel.
+
+%=====================================================
+\section{Attention Mechanisms for ConvLSTMs}
+%=====================================================
+
+Plain ConvLSTM has two blind spots: each step only mixes information within one
+kernel-radius (long-range spatial links are slow to form), and old information
+must survive many gated steps (long-range \emph{temporal} links fade). Attention
+fixes both. First, attention in general; then the ConvLSTM-specific variants.
+
+\subsection{Attention from scratch: query, key, value}
+Attention is a differentiable dictionary lookup. You have a \textbf{query} $q$
+(``what am I looking for?''), a set of \textbf{keys} $k_j$ (``labels'' on the
+stored items), and \textbf{values} $v_j$ (the stored contents). The famous
+scaled dot-product formula:
+\begin{equation}
+  \mathrm{Attention}(Q,K,V) = \mathrm{softmax}\!\left( \frac{Q K^{\top}}{\sqrt{d_k}} \right) V
+\end{equation}
+Piece by piece:
+\begin{itemize}
+  \item $Q K^{\top}$: a table of dot products, one per (query, key) pair. A dot
+  product multiplies matching entries and sums them --- it is large when two
+  vectors point the same way, so it \emph{measures similarity}: ``how relevant
+  is stored item $j$ to what I'm looking for?''
+  \item $\div \sqrt{d_k}$: divide by the square root of the key length $d_k$.
+  Why: a dot product of $d_k$ random numbers has a typical size that grows like
+  $\sqrt{d_k}$; without this division, long vectors give huge scores, softmax
+  saturates to a hard 0/1 choice, and gradients die. The division keeps scores
+  in a friendly range.
+  \item $\mathrm{softmax}$: turns a list of scores $s_j$ into positive weights
+  that sum to 1:
+  \begin{equation}
+    \mathrm{softmax}(s)_j = \frac{e^{s_j}}{\sum_m e^{s_m}}
+  \end{equation}
+  In words: exponentiate every score (making all of them positive and amplifying
+  differences), then divide each by the total so they behave like percentages.
+  \item Finally multiply by $V$: the output is the \emph{weighted average of the
+  values}, with the weights being those percentages. Highly relevant items
+  contribute a lot; irrelevant ones almost nothing.
+\end{itemize}
+\textbf{Self-attention} means $Q$, $K$, $V$ are all computed from the same
+tensor by three learned $1\times1$ projections --- every position asks a
+question of every other position.
+
+\subsection{Variant 1: Self-Attention ConvLSTM (SA-ConvLSTM, Lin et al.\ 2020)}
+Insert a \emph{self-attention memory} (SAM) module after the standard ConvLSTM
+update, so every pixel can consult every other pixel. Reshape the hidden map
+$H_t$ ($C\times H\times W$) into $N = H\!\cdot\!W$ tokens of length $C$, then:
+\begin{align}
+  Q_h = W_q * H_t, \qquad K_h = W_k * H_t, \qquad V_h = W_v * H_t
+\end{align}
+($W_q, W_k, W_v$ are $1\times1$ convolutions: at every pixel they just make a
+learned re-mix of that pixel's channel vector --- no spatial mixing yet.)
+\begin{equation}
+  A = \mathrm{softmax}\!\big( Q_h^{\top} K_h \big), \qquad
+  Z_h = V_h\, A
+\end{equation}
+$A$ is an $N\times N$ map of \emph{pixel-to-pixel} relevance: entry $(p,q)$
+says how much pixel $p$ should listen to pixel $q$ --- regardless of distance.
+$Z_h$ is each pixel's new feature: a relevance-weighted average over the whole
+frame. The same attention is also run with the query from $H_t$ but keys/values
+from a dedicated memory tensor $M_{t-1}$, giving $Z_m$ (attend to the
+\emph{past}); the two are concatenated, $Z = W_z * [Z_h; Z_m]$, and $M$ is then
+updated by its own input/forget gates (mirroring LSTM gating) before producing
+the final output $\hat H_t = \tilde O_t \circ M_t$. Net effect: long-range
+\emph{spatial} and long-range \emph{temporal} dependencies in one shot.
+
+\subsection{Variant 2: Squeeze-and-excitation style channel attention}
+A cheap add-on that re-weights \emph{channels} rather than pixels:
+\begin{equation}
+  s = \sigma\!\Big( W_2\, \mathrm{ReLU}\big( W_1\, \mathrm{GAP}(H_t) \big) \Big),
+  \qquad H'_t = s \circ H_t
+\end{equation}
+Read it: $\mathrm{GAP}$ (global average pooling) averages each channel's map
+down to a single number (``how active is this feature overall?''); a tiny
+two-layer network ($W_1$ shrink, ReLU --- which is $\max(0,x)$, i.e.\ ``keep
+positives, zero out negatives'' --- then $W_2$ expand) produces one sigmoid
+score per channel; multiply each channel map by its score. Channels carrying
+useful features get boosted, noisy ones get muted.
+
+\subsection{Variant 3: Spatial attention on the inputs}
+Compute a single-channel mask that highlights \emph{where} to look:
+\begin{equation}
+  M_t = \sigma\!\big( W_s * [\,\mathrm{AvgPool}_c(X_t);\, \mathrm{MaxPool}_c(X_t)\,] \big),
+  \qquad X'_t = M_t \circ X_t
+\end{equation}
+Average- and max-pool across channels (two summary maps: typical activity and
+peak activity per pixel), stack them, convolve to one map, sigmoid to 0--1,
+and multiply the input by it --- dimming boring regions before the ConvLSTM
+ever sees them. (Channel $+$ spatial together is the CBAM recipe.)
+
+\subsection{Variant 4: Temporal attention over hidden states}
+Instead of using only $H_T$, take a weighted average of \emph{all} time steps:
+\begin{equation}
+  e_t = w^{\top} \tanh( W_a * H_t ), \qquad
+  \alpha_t = \frac{e^{\,e_t}}{\sum_{k=1}^{T} e^{\,e_k}}, \qquad
+  H_{\text{final}} = \sum_{t=1}^{T} \alpha_t\, H_t
+\end{equation}
+First line: score each time step's hidden map (a small conv, a $\tanh$, then a
+learned dot product collapse it to one relevance number $e_t$). Second: softmax
+the scores into percentages $\alpha_t$ over time. Third: the final
+representation is the percentage-weighted sum of all hidden maps --- the model
+learns \emph{which frames mattered} (e.g., the moment convection initiated)
+instead of trusting only the last one.
+
+%=====================================================
+\section{Training in Two Paragraphs}
+%=====================================================
+A \textbf{loss function} scores how wrong the prediction is --- e.g., mean
+squared error $\mathcal{L} = \frac{1}{N}\sum_{i}(\hat y_i - y_i)^2$: for every
+pixel, take (prediction minus truth), square it (so over- and under-shooting
+both count, and big errors count extra), and average over all $N$ pixels.
+
+\textbf{Backpropagation through time} then computes, via the chain rule, how
+much each kernel weight contributed to that loss --- unrolling the recurrence
+backwards through all $T$ steps --- and \textbf{gradient descent} nudges every
+weight a small step downhill: $w \leftarrow w - \eta\, \partial\mathcal{L}/\partial w$,
+where the \textbf{learning rate} $\eta$ is the step size. The additive cell
+update $C_t = F_t \circ C_{t-1} + \dots$ is precisely what keeps these
+backward-flowing gradients from vanishing over long sequences.
+
+%=====================================================
+\section{Cheat Sheet}
+%=====================================================
+\begin{center}
+\renewcommand{\arraystretch}{1.35}
+\begin{tabular}{|c|p{11.2cm}|}
+\hline
+\textbf{Symbol} & \textbf{Meaning in one line} \\ \hline
+$X_t$ & input frame at time $t$ (channels $\times$ height $\times$ width) \\ \hline
+$H_t$ & hidden state: working memory / output map \\ \hline
+$C_t$ & cell state: long-term memory conveyor belt (also a map) \\ \hline
+$I_t, F_t, O_t$ & input / forget / output gates: 0-to-1 knobs at every pixel \& channel \\ \hline
+$\tilde C_t$ & candidate content: proposed new memory, range $-1..1$ \\ \hline
+$*$ & convolution: slide a small kernel, multiply-and-sum locally \\ \hline
+$\circ$ & elementwise product: matching entries multiplied (gating) \\ \hline
+$\sigma$ & sigmoid $1/(1+e^{-x})$: squashes to $(0,1)$ --- volume knob \\ \hline
+$\tanh$ & squashes to $(-1,1)$ --- bounded content \\ \hline
+$W_{\ast}, b_{\ast}$ & learnable kernels and biases, tuned by training \\ \hline
+$\mathrm{softmax}$ & exponentiate scores, divide by their sum $\to$ percentages \\ \hline
+$Q, K, V$ & attention's query (what I seek), keys (labels), values (contents) \\ \hline
+$\sqrt{d_k}$ & score normalizer that keeps softmax from saturating \\ \hline
+\end{tabular}
+\end{center}
+
+\begin{plainbox}{The whole report in four sentences}
+A ConvLSTM is an LSTM whose states are images and whose internal
+multiplications are convolutions, so it remembers \emph{what} happened
+\emph{where}. Three sigmoid gates (forget, input, output) act as per-pixel
+volume knobs controlling an additively updated memory map
+$C_t = F_t \circ C_{t-1} + I_t \circ \tilde C_t$, and the revealed output is
+$H_t = O_t \circ \tanh(C_t)$. The additive update is what preserves gradients
+and long-range memory. Attention add-ons (self-attention over pixels, channel
+and spatial masks, temporal weighting) let the model relate distant locations
+and distant moments that a small convolution kernel alone reaches only slowly.
+\end{plainbox}
+
+\begin{thebibliography}{9}
+\bibitem{shi2015} X.~Shi et al., ``Convolutional LSTM Network: A Machine Learning Approach for Precipitation Nowcasting,'' \emph{NeurIPS}, 2015.
+\bibitem{hochreiter} S.~Hochreiter and J.~Schmidhuber, ``Long Short-Term Memory,'' \emph{Neural Computation}, 1997.
+\bibitem{vaswani} A.~Vaswani et al., ``Attention Is All You Need,'' \emph{NeurIPS}, 2017.
+\bibitem{lin2020} Z.~Lin et al., ``Self-Attention ConvLSTM for Spatiotemporal Prediction,'' \emph{AAAI}, 2020.
+\bibitem{cbam} S.~Woo et al., ``CBAM: Convolutional Block Attention Module,'' \emph{ECCV}, 2018.
+\end{thebibliography}
+
+\end{document}

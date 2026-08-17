@@ -1,0 +1,70 @@
+\documentclass[main.tex]{subfiles}
+\begin{document}
+
+\chapter{Introduction and Taxonomy}\label{ch:intro}
+
+\section{Why this report exists}
+Our task: predict GPM rainfall from geostationary IR imagery, where heavy rain is rare,
+the evaluation climate is disjoint from training (transfer risk is the binding constraint),
+and we are considering a set of \emph{intensity-binned experts} --- a mid-level, high-level,
+and very-high-level expert that each correct the base model's predictions in their own
+rainfall regime. Before designing that, this report dissects, paper by paper, every published
+pipeline we found that \emph{divides the rainfall prediction task} --- by intensity, by
+frequency band, by modality, by stage, or by sample weight --- and hands the pieces to
+specialized sub-models.
+
+\section{The five families}
+Every paper in this report is an instance of one of five ways to split the task:
+
+\begin{description}[leftmargin=1.6em]
+\item[F1. Learned-gate MoE, intensity-aware.] A router network chooses experts per token/pixel;
+  the number or identity of experts depends on local rainfall intensity.
+  \emph{PA-Net} (Ch.~\ref{ch:panet}) is the canonical example: heavy-rain tokens get more experts.
+\item[F2. Learned-gate MoE, modality/regime-aware.] Experts specialize by data source or
+  weather regime, not intensity. \emph{KG-AMoE} (Ch.~\ref{ch:kgmoe}), \emph{MP-MoE}
+  (Ch.~\ref{ch:mpmoe}), \emph{Spatial MoE} (Ch.~\ref{ch:briefs}).
+\item[F3. Hard-wired branch/stage decomposition.] No learned gate; the split is architectural.
+  A dedicated high-resolution branch for heavy rain (\emph{DPSformer}, Ch.~\ref{ch:dpsformer}),
+  a detection stage gating a regression stage (\emph{Oya}, Ch.~\ref{ch:oya}; \emph{Huayu}),
+  a coarse deterministic stage plus a fine generative stage (\emph{VMU-Diff},
+  \emph{RectiCast}, Ch.~\ref{ch:recticast}), or a frequency-band split
+  (\emph{WADEPre}, Ch.~\ref{ch:wadepre}).
+\item[F4. Loss-level division.] One network, but the \emph{loss} allocates capacity across
+  the intensity distribution: information-content weights (\emph{Leadsee-Precip},
+  Ch.~\ref{ch:leadsee}), label-density weights (\emph{Oya}'s LDS), logit adjustment and
+  balanced-logit noise (\emph{DPSformer}).
+\item[F5. Training-schedule division.] The same network visits the distribution in phases:
+  meta-learned reweighting then extreme-only fine-tuning (\emph{ReFine}, Ch.~\ref{ch:refine});
+  intensity-aware curricula (\emph{PA-Net}, \emph{WADEPre}).
+\end{description}
+
+\begin{table}[h]\centering\small
+\begin{tabular}{@{}llll@{}}
+\toprule
+Paper & Family & Split axis & Gate type \\
+\midrule
+PA-Net & F1 & rainfall intensity (3 tiers) & learned router + hard intensity budget \\
+KG-AMoE & F2 & physical variable groups & learned soft router over 16 experts \\
+MP-MoE & F2 & NWP model regime & learned softmax gate over NWP members \\
+Spatial MoE & F2 & spatial location & learned sparse spatial gate \\
+DPSformer & F3 & resolution (heavy-rain branch) & none (parallel branches, fused) \\
+Oya / Huayu & F3 & rain / no-rain & stage-1 classifier gates stage-2 \\
+WADEPre & F3 & wavelet frequency band & none (DWT split, refiner fuses) \\
+VMU-Diff & F3 & coarse mean / fine residual & none (sequential stages) \\
+RectiCast & F3 & mean-shift / stochasticity & none (rectifier then generator) \\
+Leadsee-Precip & F4 & 92 intensity bins (loss only) & none \\
+ReFine & F5 & extreme vs.\ normal samples & none (phases) \\
+\bottomrule
+\end{tabular}
+\caption{Taxonomy of task-division strategies across the surveyed papers.}
+\end{table}
+
+\section{How to read each chapter}
+Each paper chapter follows the same template so pipelines can be compared column-by-column:
+(1) problem they solve; (2) inputs --- sensors, channels, resolution, ground truth;
+(3) the full architecture with every published equation, each followed by a plain-words
+explanation; (4) loss functions; (5) metrics and rainfall thresholds; (6) results and
+ablations; (7) a boxed \emph{lesson} translating the design to our IR$\to$GPM setting.
+A TikZ diagram of the complete pipeline appears in every chapter.
+
+\end{document}

@@ -1,0 +1,263 @@
+\documentclass[11pt]{article}
+\usepackage[margin=1in]{geometry}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{xcolor}
+\usepackage{hyperref}
+\hypersetup{colorlinks=true,linkcolor=blue}
+
+\newcommand{\R}{\mathbb{R}}
+\newcommand{\by}{\!\times\!}
+
+\title{\textbf{The Bottleneck, Exactly:\\ every operation between the encoder and the decoder}\\[4pt]
+\large v12/v14/v15a shared trunk --- \texttt{base\_ch}$=32$, $8c=256$ channels, $12\by12$ grid}
+\author{Rain nowcasting --- architecture note}
+\date{}
+
+\begin{document}
+\maketitle
+
+\section{Notation and the path into the bottleneck}
+
+Let $c=\texttt{base\_ch}=32$. A batch is $B$ samples. The input stack is
+$x\in\R^{B\by C_{\text{in}}\by 96\by 96}$ with $C_{\text{in}}=37$
+(12 channels $\by$ 3 frames $+$ 1 temporal difference). Every \texttt{ConvBlock}
+preserves spatial size; every \texttt{MaxPool2d(2)} halves it. Tracing shapes:
+
+\begin{align}
+s_1 &= \mathrm{Enc}_1(x) \in \R^{B\by 32\by 96\by 96}, \\
+s_2 &= \mathrm{Enc}_2(\mathrm{pool}\,s_1) \in \R^{B\by 64\by 48\by 48}, \\
+s_3 &= \mathrm{Enc}_3(\mathrm{pool}\,s_2) \in \R^{B\by 128\by 24\by 24}, \\
+b\phantom{_3} &= \mathrm{Bott}(\mathrm{pool}\,s_3) \in \R^{B\by \mathbf{256}\by \mathbf{12}\by \mathbf{12}}.
+\end{align}
+
+The tensor $b$ is \emph{the bottleneck}: $8c=256$ feature channels over a
+$12\by12$ spatial grid, i.e. $N=144$ spatial locations (``tokens''), each a
+$D=256$-dimensional vector. Three stride-2 pools give a total stride of $8$, so
+one bottleneck cell corresponds to an $8\by8$ patch of the $96\by96$ internal
+grid (\S\ref{sec:spatial} relates this to the $41\by41$ target).
+
+\section{The convolutional bottleneck block \texttt{Bott}}
+
+$\mathrm{Bott}=\texttt{ConvBlock}(128\!\to\!256)$ is the sequence
+\[
+\texttt{Conv}_{3\by3}\to\texttt{BN}\to\texttt{GELU}\to\texttt{Dropout2d}
+\to\texttt{Conv}_{3\by3}\to\texttt{BN}\to\texttt{GELU}.
+\]
+Let the input be $u=\mathrm{pool}\,s_3\in\R^{B\by128\by12\by12}$.
+
+\paragraph{(a) Convolution ($3\by3$, padding 1).}
+For output channel $o$ and location $(i,j)$,
+\[
+z^{(1)}_{o,i,j} \;=\; \beta_o \;+\; \sum_{k=1}^{128}\ \sum_{a=-1}^{1}\sum_{b=-1}^{1}
+W^{(1)}_{o,k,a,b}\; u_{k,\,i+a,\,j+b},
+\]
+with zero padding at the borders. Weight $W^{(1)}\in\R^{256\by128\by3\by3}$.
+
+\paragraph{(b) BatchNorm2d.}
+Per channel $o$, statistics are pooled over the batch \emph{and} both spatial
+axes. With $M=B\cdot12\cdot12$,
+\[
+\mu_o=\frac1M\sum_{n,i,j} z^{(1)}_{o,i,j},\qquad
+\sigma_o^2=\frac1M\sum_{n,i,j}\!\big(z^{(1)}_{o,i,j}-\mu_o\big)^2,\qquad
+\hat z^{(1)}_{o,i,j}=\frac{z^{(1)}_{o,i,j}-\mu_o}{\sqrt{\sigma_o^2+\varepsilon}},
+\]
+then the affine map $\;y_{o,i,j}=\gamma_o\,\hat z^{(1)}_{o,i,j}+b_o$
+($\gamma,b\in\R^{256}$, $\varepsilon=10^{-5}$). At inference the running
+$(\mu_o,\sigma_o^2)$ replace the batch statistics.
+
+\paragraph{(c) GELU.} Exact (erf) form, elementwise:
+\[
+\mathrm{GELU}(t)=t\,\Phi(t)=t\cdot\tfrac12\big(1+\mathrm{erf}(t/\sqrt2)\big).
+\]
+
+\paragraph{(d) Dropout2d ($p=0.1$).} During training, each \emph{entire channel}
+is zeroed independently with probability $p$ and survivors are scaled by
+$1/(1-p)$; at inference it is the identity. (Channel-wise, not element-wise ---
+appropriate for conv feature maps.)
+
+\paragraph{(e)} A second $\texttt{Conv}_{3\by3}(256\!\to\!256)\to\texttt{BN}\to\texttt{GELU}$
+identical in form yields $b\in\R^{B\by256\by12\by12}$.
+
+\section{Satellite conditioning (before attention)}
+
+The satellite id $s\in\{0,1,2\}$ (himawari/goes/meteosat) is injected as a
+learned per-channel bias:
+\[
+e = E[s]\in\R^{16}\quad(\text{embedding table } E\in\R^{3\by16}),\qquad
+g = W_s\,e + b_s \in\R^{256}\quad(W_s\in\R^{256\by16}),
+\]
+\[
+b_{n,o,i,j}\;\leftarrow\; b_{n,o,i,j} + g_{n,o}\qquad(\text{broadcast over }i,j).
+\]
+\textbf{Note the weakness:} $g$ is added identically to all $144$ locations and
+has \emph{no multiplicative term}. It is a spatially-uniform shift --- it can
+translate the feature cloud per satellite, but cannot rescale, gate, or spatially
+re-weight it. (See \S\ref{sec:improve}, item 1.)
+
+\section{Tokenization and positional embedding}
+
+Attention is permutation-invariant, so spatial order must be re-injected. Flatten
+the grid to a sequence and add a learned absolute position code
+$P\in\R^{1\by144\by256}$ (init $\mathcal N(0,0.02^2)$, truncated):
+\[
+T \;=\; \mathrm{reshape}\big(b,\ B\by256\by144\big)^{\!\top}\ \in\ \R^{B\by144\by256},
+\qquad
+T^{(0)} \;=\; T + P .
+\]
+The transpose puts the sequence axis ($N=144$) before the feature axis ($D=256$),
+so each of the $144$ tokens is a $256$-vector. $P$ is the \emph{only} carrier of
+absolute spatial identity from here on.
+
+\section{Multi-head self-attention (per block, $L=2$ blocks)}
+
+Each block is \textbf{pre-norm}. Heads $H=4$, head width $d_h=D/H=64$. Write the
+block input as $X\in\R^{N\by D}$ (per sample; batch axis suppressed).
+
+\paragraph{(a) LayerNorm} over the feature axis, per token $t$:
+\[
+\mathrm{LN}(x_t)=\gamma\odot\frac{x_t-\mu_t}{\sqrt{v_t+\varepsilon}}+\beta,\quad
+\mu_t=\tfrac1D\!\sum_{d} x_{t,d},\quad v_t=\tfrac1D\!\sum_d (x_{t,d}-\mu_t)^2,\quad
+\gamma,\beta\in\R^{256}.
+\]
+Let $\tilde X=\mathrm{LN}_1(X)$.
+
+\paragraph{(b) Q/K/V projections.} A single packed projection
+$W_{\text{in}}\in\R^{3D\by D},\,b_{\text{in}}\in\R^{3D}$ produces
+\[
+[\,Q\,;\,K\,;\,V\,] = \tilde X\,W_{\text{in}}^{\!\top} + b_{\text{in}},
+\qquad Q,K,V\in\R^{N\by D}.
+\]
+Each is split into $H$ heads: $Q=[Q^1\!\cdots Q^H]$, $Q^h\in\R^{N\by 64}$, etc.
+
+\paragraph{(c) Scaled dot-product attention}, per head $h$:
+\[
+A^h=\mathrm{softmax}\!\Big(\frac{Q^h (K^h)^{\!\top}}{\sqrt{d_h}}\Big)\in\R^{N\by N},
+\qquad
+O^h=\mathrm{Dropout}_{0.1}(A^h)\,V^h\in\R^{N\by 64}.
+\]
+The softmax is row-wise: $A^h_{tu}=\dfrac{\exp(q^h_t\!\cdot k^h_u/8)}{\sum_{u'}\exp(q^h_t\!\cdot k^h_{u'}/8)}$
+(since $\sqrt{d_h}=8$). Row $t$ of $A^h$ is a distribution over \emph{all} $144$
+locations --- this is the only globally-connected operation in the network; every
+bottleneck cell can read every other in one step.
+
+\paragraph{(d) Concatenate heads and project out:}
+\[
+O=[\,O^1\!\cdots O^H\,]\in\R^{N\by 256},\qquad
+\mathrm{MHA}(\tilde X)=O\,W_O^{\!\top}+b_O,\quad W_O\in\R^{256\by256}.
+\]
+
+\paragraph{(e) Residual, then MLP sub-block (pre-norm again):}
+\[
+X' = X + \mathrm{MHA}(\mathrm{LN}_1(X)),
+\]
+\[
+X'' = X' + \underbrace{\mathrm{Linear}_{512\to256}\!\big(\mathrm{Dropout}_{0.1}(\mathrm{GELU}(\mathrm{Linear}_{256\to512}(\mathrm{LN}_2(X'))))\big)}_{\text{2-layer MLP, hidden width }2D=512}.
+\]
+The block map is $X\mapsto X''$. Two such blocks are composed:
+$T^{(2)}=\mathrm{Blk}_2(\mathrm{Blk}_1(T^{(0)}))$.
+
+\section{Back to a feature map}
+
+Undo the tokenization:
+\[
+b' \;=\; \mathrm{reshape}\big((T^{(2)})^{\!\top},\ B\by256\by12\by12\big)\ \in\ \R^{B\by256\by12\by12},
+\]
+and $b'$ enters the decoder: $\mathrm{up}_3=\texttt{ConvTranspose2d}(256\!\to\!128,\,2,2)$
+upsamples $12\!\to\!24$, concatenates the skip $s_3$, and $\texttt{ConvBlock}(256\!\to\!128)$
+continues. The bottleneck's job is done: it has globally re-mixed the $12\by12$
+grid and handed a same-shaped, context-aware tensor back.
+
+\section{Budget: where the parameters and FLOPs sit}
+
+\begin{center}
+\begin{tabular}{lrr}
+\toprule
+component & params & MACs / sample (approx) \\
+\midrule
+\texttt{Bott} conv block ($128\!\to\!256\!\to\!256$) & $886{,}272$ & $\sim\!127$\,M \\
+satellite embed $+$ projection            & $4{,}400$   & negligible \\
+positional embedding $P$                  & $36{,}864$  & --- \\
+attention block $\by 2$ (in/out proj, MLP)& $1{,}054{,}208$ & $\sim\!172$\,M \\
+\midrule
+\textbf{bottleneck total}                 & $\mathbf{\sim1.98\,M}$ & $\sim\!300$\,M \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+The whole model is $\sim$2--4\,M parameters, so \textbf{the bottleneck alone is
+$\sim$40--50\%}, and \textbf{self-attention alone is $\sim$1.05\,M}. Any capacity
+change here is a large fraction of the model --- relevant to the v10 lesson
+(added capacity won CV, lost LB).
+
+\section{Spatial semantics: what one token can resolve}
+\label{sec:spatial}
+
+Total encoder stride is $8$, so the $12\by12$ grid has a \emph{pitch} of $8$
+internal pixels. The internal grid is $96$ but the scored target is $41\by41$;
+the pixel ratio is $41/96=0.427$. Hence:
+\[
+\text{one bottleneck cell} \;\approx\; 8\times0.427 \;=\; 3.42\ \text{target pixels of pitch.}
+\]
+The learned position grid $P$ therefore resolves absolute location to
+$\sim\!3.4$ target-px granularity, and global attention gives every cell an
+unbounded receptive field. Compare the measured storm peak-miss ($\sim\!9$ target
+px). \textbf{The bottleneck grid is finer than the error} ($9/3.42\approx2.6$
+cells): resolution is \emph{not} the binding constraint --- the ambiguity is in
+\emph{which} of several plausible cells the core occupies, i.e.\ information, not
+grid pitch. This is consistent with the v15a where-only result (a placement-only
+trunk still plateaus at $\sim\!9$px).
+
+\section{Where the bottleneck can actually be improved}
+\label{sec:improve}
+
+Ranked by transfer risk (the binding constraint). Items 1--3 change \emph{how
+existing information is used}, add few parameters, and are the safe bets; items
+4--5 add capacity and likely repeat v10.
+
+\paragraph{1. FiLM satellite conditioning (LOW risk, recommended).}
+Replace the additive-only shift by a scale \emph{and} shift:
+\[
+b_{n,o,i,j}\leftarrow \gamma_{s,o}\odot b_{n,o,i,j} + \beta_{s,o},\qquad
+[\gamma_s;\beta_s]=W_s\,E[s].
+\]
+Cost: one extra $256$-vector per satellite ($\sim$4\,k params). Motivation: the
+per-satellite errors are wildly unequal (goes $0.80$ vs him $0.01$ tile-RMSE;
+goes peak-miss $7$px vs meteosat $11$px). A uniform shift cannot express
+``trust/normalize this sensor's features differently''; FiLM can. This targets
+the \emph{measured} disparity rather than the placement wall.
+
+\paragraph{2. Relative / 2D-factorised position (LOW risk).}
+Absolute $P$ tells a token \emph{where it is}; localization wants \emph{where the
+storm is relative to me}. Add a learned relative bias $R_{\Delta i,\Delta j}$ to
+the attention logits:
+\[
+A^h_{tu}=\mathrm{softmax}_u\!\Big(\tfrac{q^h_t\cdot k^h_u}{\sqrt{d_h}}
++ R^h_{\,i_t-i_u,\ j_t-j_u}\Big).
+\]
+$\sim\!$few\,k params ($H\by(2\!\cdot\!12\!-\!1)^2$). Directly encodes direction
+and distance to the core --- the placement question, in the attention itself.
+
+\paragraph{3. Coordinate channels (LOW risk).}
+Concatenate two normalised coordinate maps $(i/11,\,j/11)$ to $b$ before
+attention. $\sim\!$0 params; lets convs/attention reason about absolute position
+without leaning entirely on $P$.
+
+\paragraph{4. More heads at fixed width (MEDIUM).}
+$H:4\!\to\!8$ (keep $D=256$, so $d_h:64\!\to\!32$): finer relational resolution,
+\emph{same} parameter count in the projections. Cheap to try; watch the CV/LB gap.
+
+\paragraph{5. Higher-resolution attention or a wider bottleneck (HIGH).}
+Attention at $24\by24$ (the $s_3$ level) is $4\by$ tokens and $16\by$ attention
+FLOPs and more capacity; widening $8c$ likewise. These are exactly the moves that
+lost LB in v10. Only if 1--4 show a real, transferring gain first.
+
+\paragraph{Honest expectation.} The where-only experiment argues the $9$px floor
+is information-limited, so none of these is likely to \emph{break} the placement
+wall. Items 1 and 2 are worth doing anyway because they address the
+\emph{per-satellite} structure we actually measured (the goes-vs-meteosat split),
+which is a using-the-information-better question, not a break-the-wall one --- and
+they are small and transfer-safe.
+
+\end{document}

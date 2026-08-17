@@ -1,0 +1,330 @@
+\chapter{Oya --- Split by Question: ``Is It Raining?'' then ``How Much?''}\label{ch:oya}
+
+\begin{center}\small
+\emph{Oya: Deep Learning for Accurate Global Precipitation Estimation} (NASA / Google),
+arXiv:2511.10562. \url{https://arxiv.org/html/2511.10562}
+\end{center}
+
+\noindent\textbf{Read this chapter first.} Of all ten papers, Oya solves the problem closest
+to ours: infrared satellite imagery in, GPM spaceborne-radar rainfall out, worldwide, with a
+severe long tail.
+
+\section{The problem in one page}
+Most of the world has no weather radar. The paper notes that outside South Africa,
+essentially no African country has a working radar station. Rain there must be estimated from
+space.
+
+Two space-based options exist, and both are inadequate alone:
+
+\begin{itemize}[nosep]
+\item \textbf{Passive microwave (PMW)} sensors on low-orbit satellites measure something
+      physically close to rain, but pass over any given place only occasionally. To fill the
+      gaps, operational products like IMERG "morph" --- interpolate --- between overpasses,
+      which degrades accuracy.
+\item \textbf{Geostationary (GEO)} satellites stare at the same hemisphere continuously, every
+      10--15 minutes, in many wavelengths. But they see cloud tops, not rain.
+\end{itemize}
+
+Existing GEO-based algorithms use one infrared channel and a hand-fitted curve from cloud-top
+temperature to rain rate. Oya's thesis: use \emph{all} the channels, learn the relationship
+with a neural network, and train against the best available truth --- the GPM radar.
+
+\begin{keyidea}
+Oya's split is the simplest possible and the most transferable: one network decides
+\emph{whether} it is raining, a second decides \emph{how much} given that it is raining, and
+the two are multiplied. This is a two-bin expert system, and it is the natural ancestor of
+the mid/high/very-high design we are considering.
+\end{keyidea}
+
+\section{The data journey}
+\subsection{What goes in}
+Three satellite constellations covering 60$^\circ$N to 60$^\circ$S: GOES-16/18 (Americas),
+Meteosat-9/10 (Africa, Europe), Himawari-8/9 (Asia, Oceania).
+
+Channels used --- and this breadth is the point:
+\begin{itemize}[nosep]
+\item \textbf{Visible}: 0.47, 0.51, 0.64\,$\mu$m --- how bright/thick the cloud is (daytime only).
+\item \textbf{Near-infrared}: 0.86--2.3\,$\mu$m --- cloud particle size, ice versus water, snow.
+\item \textbf{Infrared}: 3.9--13.3\,$\mu$m --- cloud-top temperature, water vapour at several
+      altitudes, cloud phase.
+\end{itemize}
+
+\begin{plainwords}
+Why do extra channels help so much? A single thermal-infrared channel tells you the cloud top
+is cold. Cold means high. High \emph{might} mean deep convection and heavy rain --- or it
+might be thin cirrus, which rains nothing. Adding near-infrared reveals particle size (large
+ice particles indicate an active storm), and visible reveals optical thickness (thin cirrus
+is translucent, a thunderstorm anvil is not). Together they disambiguate what one channel
+cannot. Oya's ablation shows this is worth more than any other design choice they made.
+\end{plainwords}
+
+\subsection{What comes out, and the shapes}
+\begin{center}\small
+\begin{tabular}{@{}lll@{}}
+\toprule
+Stage & Shape & Meaning \\
+\midrule
+Raw GEO scene & \shape{(huge, huge, $C$)} & full-disc satellite image, all channels \\
+Regridded & 5\,km equirectangular & common grid across satellites \\
+Training patch & \shape{(128, 128, $C$)} & 640\,km $\times$ 640\,km tile \\
+Stage-1 output & \shape{(128, 128)} & probability of rain, each value in $[0,1]$ \\
+Stage-2 output & \shape{(128, 128)} & $\log$ rain rate, conditional on raining \\
+Final output & \shape{(128, 128)} & rain rate in mm/h \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\subsection{The ground truth, and the mask}
+Truth is GPM CORRA v07 --- dual-frequency radar (Ku 13.6\,GHz, Ka 35.5\,GHz) at 5\,km,
+described in the paper as the most accurate spaceborne surface rain estimate available.
+
+But CORRA only sees a narrow swath under the satellite's track. In any given $128\times128$
+patch, most pixels have \emph{no truth at all}.
+
+\begin{plainwords}
+Picture the satellite image as a full page and the radar truth as a single stripe drawn
+across it. You can only mark the model's homework on the stripe. So the loss is computed
+\emph{only} where truth exists, using a mask $m_{ij}$ that is 1 on the stripe and 0
+elsewhere. The model still \emph{sees} the whole patch as input --- surrounding context is
+what lets it interpret the stripe --- but is only scored on the stripe. Our GPM labels have
+this same structure, which is why this detail matters to us.
+\end{plainwords}
+
+\section{The architecture}
+\begin{figure}[h]\centering
+\begin{tikzpicture}[node distance=5mm and 10mm]
+\node[data] (in) {GEO patch\\\shape{128$\times$128$\times$C}\\VIS + NIR + IR};
+\node[block, above right=6mm and 12mm of in] (c) {U-Net $f_1$\\\textbf{detection}\\sigmoid out};
+\node[expert, below right=6mm and 12mm of in] (q) {U-Net $f_2$\\\textbf{intensity}\\$\log$ rate out};
+\node[gate, right=42mm of in] (mul) {$\times$};
+\node[data, right=of mul] (out) {rain rate\\mm/h};
+\draw[arr] (in)--(c); \draw[arr] (in)--(q);
+\draw[arr] (c)-- node[note,above]{$p\in[0,1]$} (mul);
+\draw[arr] (q)-- node[note,below]{$\exp(\cdot)$} (mul);
+\draw[arr] (mul)--(out);
+\node[loss, above=5mm of c] (l1) {weighted BCE, masked};
+\node[loss, below=5mm of q] (l2) {LDS-weighted $L_2$ in log space, masked};
+\draw[arr,dashed] (c)--(l1); \draw[arr,dashed] (q)--(l2);
+\end{tikzpicture}
+\caption{Oya. Two U-Nets of identical shape, trained on different questions, multiplied
+together. Each has its own loss.}
+\end{figure}
+
+The whole model is:
+\begin{equation}
+f(\boldsymbol\theta, \mathbf x) = f_1(\theta_1, \mathbf x)\cdot f_2(\theta_2, \mathbf x)
+\end{equation}
+
+\begin{symbols}
+\begin{tabular}{@{}ll@{}}
+$\mathbf x$ & the input patch, \shape{(128,128,$C$)} \\
+$f_1$ & detection network; outputs a probability of rain per pixel \\
+$\theta_1$ & its knobs \\
+$f_2$ & intensity network; outputs how hard it rains \emph{assuming} it rains \\
+$\theta_2$ & its knobs \\
+$\cdot$ & ordinary multiplication, pixel by pixel \\
+\end{tabular}
+\end{symbols}
+
+\begin{plainwords}
+Two specialists answering two different questions. Where the detector says "0.02 probability
+of rain," the product is near zero regardless of what the intensity network claims. Where the
+detector says 0.95, the intensity network's answer passes through nearly unchanged. The
+detector acts as a gate --- and this is exactly the gating idea, in its simplest form.
+\end{plainwords}
+
+\subsection{Why splitting helps here}
+Consider training a single network to output rain rate directly. 95\% of its training signal
+comes from dry pixels whose answer is zero. It spends nearly all its capacity learning to
+output zero.
+
+Now split. The detector's job is a balanced-ish yes/no question --- and crucially, the
+intensity network is \textbf{trained only on raining pixels}. Every gradient it ever receives
+comes from a pixel where it actually rained. It never wastes a single parameter learning to
+output zero.
+
+\begin{keyidea}
+Splitting does not merely re-weight the problem --- it \emph{removes} the dry majority from
+the intensity expert's training set entirely. That is a stronger intervention than any loss
+weighting, and it is the core reason two-stage designs work.
+\end{keyidea}
+
+\subsection{Why predict the logarithm?}
+Stage 2 predicts $\log(\text{rain rate})$, not rain rate.
+
+\begin{plainwords}
+Rain rates span orders of magnitude: 0.2\,mm/h drizzle to 50\,mm/h downpour. Under plain MSE,
+an error of 5\,mm/h on a 50\,mm/h event contributes $25$ to the loss, while the same
+\emph{relative} error on a 0.5\,mm/h event contributes $0.0025$ --- ten thousand times less.
+The model would effectively ignore light rain entirely. Taking logarithms converts ratios
+into differences, so being wrong by a factor of two costs the same whether the truth is 0.5
+or 50. Predictions are exponentiated at the end to return to mm/h.
+\end{plainwords}
+
+\section{The loss functions, decoded}
+\subsection{Stage 1: masked, weighted cross-entropy}
+\begin{equation}
+\mathcal L_1 = -\!\!\sum_{ij:\,m_{ij}=1}\!\! w_{\text{pos}}\,y_{ij}\log \hat p_{ij}
+\;+\; w_{\text{neg}}(1-y_{ij})\log(1-\hat p_{ij})
+\end{equation}
+
+\begin{symbols}
+\begin{tabular}{@{}ll@{}}
+$m_{ij}$ & mask: 1 if GPM truth exists at this pixel, else 0 --- the sum runs only over those \\
+$y_{ij}$ & true label: 1 if rain $\ge 0.2$\,mm/h, else 0 \\
+$\hat p_{ij}$ & predicted probability of rain \\
+$\log$ & natural logarithm \\
+$w_{\text{pos}}$ & weight on raining pixels, $>1$ \\
+$w_{\text{neg}}$ & weight on dry pixels, $<1$ \\
+minus sign & makes the whole thing positive, so smaller = better \\
+\end{tabular}
+\end{symbols}
+
+\begin{plainwords}
+This is cross-entropy, the standard yes/no loss. For a raining pixel ($y=1$) only the first
+term survives, and it equals $-\log \hat p$: predict 0.99 and you pay $0.01$; predict 0.01 and
+you pay $4.6$. Confident and wrong is punished savagely. The weights exist because rain and
+no-rain occur in an 18:1 ratio; without them the model would learn "always dry."
+\end{plainwords}
+
+\begin{worked}
+A raining pixel, $y=1$, with $w_{\text{pos}} = 4$.
+
+Model says $\hat p = 0.2$ (doubtful): cost $= -4\times\log(0.2) = 4\times1.61 = 6.44$.
+
+Model says $\hat p = 0.8$ (confident): cost $= -4\times\log(0.8) = 4\times0.22 = 0.89$.
+
+Seven times cheaper to be right. And because $w_{\text{pos}}=4$, this pixel matters four
+times as much as a dry one --- which is how the 18:1 imbalance gets neutralised.
+\end{worked}
+
+\subsection{Stage 2: Label Distribution Smoothing --- the clever part}
+\begin{equation}
+\mathcal L_2 = \sum_{ij:\;y_{ij}>0.2} w_{ij}\big(\log \hat P_{ij} - \log P_{ij}\big)^2,
+\qquad
+w_{ij} = \frac{1}{\hat\rho(y_{ij})}
+\end{equation}
+where the density is estimated by smoothing the histogram of observed rain rates:
+\begin{equation}
+\hat\rho(y) = \frac{1}{n}\sum_{k} K(y-y_k,\ \sigma)
+\end{equation}
+
+\begin{symbols}
+\begin{tabular}{@{}ll@{}}
+$P_{ij}$ & true rain rate; $\hat P_{ij}$ the predicted one \\
+$\log\hat P - \log P$ & error measured in log space (see above) \\
+$w_{ij}$ & the LDS weight for this pixel \\
+$\hat\rho(y)$ & estimated \emph{density}: how common rain rates near $y$ are in the data \\
+$K(\cdot,\sigma)$ & a Gaussian "bump" of width $\sigma$ placed at each observed value \\
+$n$ & number of observations \\
+$y_k$ & the $k$-th observed rain rate in the training set \\
+\end{tabular}
+\end{symbols}
+
+\begin{plainwords}
+Build a histogram of every rain rate in your training data. Drizzle: a huge bar. 40\,mm/h: a
+sliver. Now smear each bar into a smooth bump so the curve has no gaps, and weight each pixel
+by one divided by the height of that curve at its rain rate. Common rates get small weights;
+rare heavy rates get large ones. The model is thereby forced to care about heavy rain in
+proportion to how \emph{rare} it is, not how often it appears.
+
+Why smooth rather than use the raw histogram? Because a 39.8\,mm/h event and a 40.1\,mm/h
+event are the same kind of event and should get similar weights. A raw histogram with
+discrete bins gives them arbitrarily different weights if they straddle a bin edge, and empty
+bins would give infinite weight. Smoothing fixes both.
+\end{plainwords}
+
+\begin{worked}
+Suppose the smoothed density gives $\hat\rho = 0.40$ at 1\,mm/h and $\hat\rho = 0.004$ at
+40\,mm/h.
+
+Weight at 1\,mm/h: $1/0.40 = 2.5$. Weight at 40\,mm/h: $1/0.004 = 250$.
+
+The extreme pixel counts 100 times more. If extremes are 1/100th as frequent, their total
+contribution to the loss now roughly matches that of light rain --- which is exactly the
+intent.
+\end{worked}
+
+\section{Results}
+Over Africa, scored against GPM CORRA at the light threshold ($\ge0.2$\,mm/h):
+
+\begin{center}\small
+\begin{tabular}{@{}lrrrr@{}}
+\toprule
+Product & CSI $\uparrow$ & POD $\uparrow$ & FAR $\downarrow$ & Bias ($\to1$) \\
+\midrule
+CRR (operational GEO) & 0.212 & 0.279 & 0.531 & 0.595 \\
+PDIR-Now (single IR channel) & 0.026 & 0.075 & 0.961 & 1.935 \\
+IMERG Early (microwave) & 0.447 & 0.686 & 0.438 & 1.221 \\
+IMERG Final (microwave + gauges) & 0.414 & 0.746 & 0.518 & 1.550 \\
+\textbf{Oya (infrared only)} & \textbf{0.521} & 0.705 & \textbf{0.334} & \textbf{1.058} \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\begin{plainwords}
+The headline: a model using only geostationary imagery beats IMERG Final --- the
+gauge-corrected, months-of-latency, multi-satellite gold standard. Its bias of 1.058 is also
+the closest to the ideal 1.0, meaning it neither over- nor under-forecasts overall, while
+IMERG Final at 1.550 over-forecasts by half.
+\end{plainwords}
+
+\subsection{The ablations --- which ideas actually mattered}
+CSI at light and extreme thresholds, with one component removed at a time:
+
+\begin{center}\small
+\begin{tabular}{@{}lrr@{}}
+\toprule
+Variant & CSI light & CSI extreme \\
+\midrule
+Only the 10.7\,$\mu$m channel & 0.319 & 0.145 \\
+All channels & 0.490 & 0.205 \\
+\midrule
+Without augmentation & 0.435 & 0.117 \\
+With augmentation (flips, rotations) & 0.490 & 0.148 \\
+\midrule
+Without LDS weighting & 0.490 & 0.148 \\
+\textbf{With LDS weighting} & 0.490 & \textbf{0.205} \\
+\midrule
+Without IMERG pre-training & 0.490 & 0.205 \\
+With IMERG pre-training & 0.521 & 0.231 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\begin{keyidea}
+Look at the LDS row. Adding it changed light-rain skill not at all ($0.490$ either way) but
+lifted extreme-rain skill from $0.148$ to $0.205$ --- a 38\% relative gain on the hardest
+category, for a loss-function change of a few lines, with \emph{no cost} elsewhere. That is
+the best effort-to-payoff ratio anywhere in this booklet.
+\end{keyidea}
+
+Two more findings worth noting:
+
+\textbf{Patch size saturates.} $32^2$ patches scored 0.472, $64^2$ scored 0.491, $128^2$
+scored 0.494. Beyond roughly 320\,km of context, more surrounding information stops helping.
+
+\textbf{Pre-training on a worse dataset helps.} They pre-trained on IMERG --- less accurate
+than CORRA but spatially complete --- then fine-tuned on CORRA. This gained about $+0.03$ CSI
+everywhere. Abundant imperfect labels first, scarce accurate labels second.
+
+\begin{lesson}
+Oya is our problem with a bigger budget. Four concrete take-aways:
+
+\textbf{1. Add LDS to our loss before doing anything else.} It is the control experiment any
+expert architecture must beat. Compute the smoothed density of GPM rain rates in our training
+labels, weight each pixel by its reciprocal. Their ablation says $+0.057$ CSI at extremes for
+free.
+
+\textbf{2. Use every channel we have.} Single-channel to all-channel was their largest single
+gain ($0.145 \to 0.205$ at extremes).
+
+\textbf{3. The two-stage factorisation is our design, with two bins.} Detection $\times$
+conditional intensity is a rain/no-rain expert split. Our mid/high/very-high proposal
+generalises it to four bins. The mechanism that makes it work --- the intensity expert never
+sees dry pixels --- is what we should preserve: each expert should be trained only on data in
+its own regime.
+
+\textbf{4. Their 320\,km saturation matches our own finding} that a modest context window
+suffices and that motion/advection adds nothing. Context, not flow.
+\end{lesson}

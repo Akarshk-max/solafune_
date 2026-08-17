@@ -1,0 +1,405 @@
+\documentclass[11pt]{article}
+
+\usepackage[a4paper,margin=1in]{geometry}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{xcolor}
+\usepackage{graphicx}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,fit,backgrounds}
+\usepackage[colorlinks=true,linkcolor=black,urlcolor=blue,citecolor=black]{hyperref}
+\usepackage{enumitem}
+\usepackage{titlesec}
+\usepackage{fancyhdr}
+
+\definecolor{accent}{HTML}{2A78D6}
+\definecolor{muted}{HTML}{52514E}
+\definecolor{boxbg}{HTML}{F1EFE8}
+
+\titleformat{\section}{\Large\bfseries\color{accent!80!black}}{\thesection}{0.6em}{}
+\titleformat{\subsection}{\large\bfseries}{\thesubsection}{0.6em}{}
+
+\pagestyle{fancy}\fancyhf{}
+\lhead{\small\color{muted}Rain Nowcasting --- v9 architecture proposal}
+\rhead{\small\color{muted}\thepage}
+\renewcommand{\headrulewidth}{0.2pt}
+
+\newcommand{\R}{\mathbb{R}}
+\newcommand{\note}[1]{\vspace{2pt}\noindent{\small\color{muted}#1}\vspace{2pt}}
+
+\title{\vspace{-1.2cm}\textbf{From ``how much'' to ``where'':\\ a placement-first redesign of the rain nowcasting model}\\[4pt]
+\large v9 proposal --- added channels (v9a) and a siamese multi-scale encoder (v9b)}
+\author{Amogh Shukla}
+\date{\today}
+
+\begin{document}
+\maketitle
+\thispagestyle{fancy}
+
+\begin{abstract}
+\noindent
+Our model, and the leaderboard around it, sits at a plateau near tile-RMSE
+$0.69$. A controlled analysis --- an ``oracle'' study on the ground truth plus
+two of our own loss experiments (focal on the gate, tail-weighting on the
+intensity) --- shows the plateau is not a tuning problem but an
+\emph{information wall}: a predictor with a \emph{perfect} per-tile rainfall
+\emph{amount} but no idea \emph{where} the rain sits inside the tile already
+scores $0.677$. The remaining error is dominated by within-tile
+\emph{placement}, not magnitude. This report proposes a two-step, attribution-clean
+response: (v9a) feed the model four physically-motivated channels that carry
+localisation signal, and (v9b) restructure the encoder so it can actually use
+them --- a shared (siamese) per-frame encoder with multi-scale temporal
+``compare'' blocks that expose cloud motion at the resolution where motion is
+visible. We give the full architecture with tensor shapes and weight counts, a
+parameter and compute budget, and an experiment protocol whose diagnostics
+distinguish a genuine placement gain from an accidental one.
+\end{abstract}
+
+\section{Problem, metric, and the wall}
+
+\paragraph{Task.} Predict the next 30-minute rain map ($41\times41$, mm/hr) for a
+$\sim430$\,km tile from the previous 30 minutes of geostationary satellite
+imagery (three frames, 16 spectral bands, three different satellites:
+Himawari/AHI, GOES/ABI, Meteosat/FCI).
+
+\paragraph{Metric.} Per-tile RMSE, then a plain mean over tiles:
+\[
+\text{score} = \frac{1}{N_{\text{tiles}}}\sum_t \sqrt{\tfrac{1}{P}\textstyle\sum_p (\hat y_{t,p}-y_{t,p})^2}.
+\]
+Two facts about this metric dominate everything: $82\%$ of pixels are exact
+zeros, so the best \emph{constant} prediction is $0$; and squared error is
+carried by a tiny wet minority --- the $\ge 5$\,mm/hr pixels ($\sim1\%$ of all
+pixels) hold $\sim82\%$ of the total squared error.
+
+\paragraph{The wall (oracle analysis).} Scoring ``cheating'' predictors built
+from the ground truth itself isolates where the achievable error lives
+(Table~\ref{tab:oracle}). The key line: a predictor that knows each tile's
+\emph{exact mean rainfall} but paints it flat scores $0.677$ --- and the whole
+competitive pack, us included, sits at or just above that value. Perfect
+``how much'' is already achieved; the score is now decided by ``where''.
+
+\begin{table}[h]\centering
+\small
+\begin{tabular}{lc}
+\toprule
+Oracle predictor (built from truth) & tile-RMSE \\
+\midrule
+predict zero everywhere & 0.746 \\
+per-location climatology (in-sample) & 0.798 \\
+oracle tile \emph{median}, painted flat & 0.718 \\
+\textbf{oracle tile \emph{mean}, painted flat (the wall)} & \textbf{0.677} \\
+oracle mean $+$ perfect wet/dry mask & 0.594 \\
+\midrule
+our v4 submission (LB) & 0.6918 \\
+our v7 submission, focal gate (LB) & 0.6899 \\
+\bottomrule
+\end{tabular}
+\caption{The achievable-error ladder. Everything from ``predict zero'' to the
+wall is a \emph{how much} quantity; the $0.677\!\to\!0.594$ jump is pure
+localisation, worth $\sim2.5\times$ the entire top-to-pack gap.}
+\label{tab:oracle}
+\end{table}
+
+\section{Evidence: two of our own experiments confirm the wall}
+
+We ran two isolated loss changes on the identical fold-0 split, each read with a
+diagnostic ladder (gate confusion, signed magnitude bias, error decomposition).
+
+\paragraph{Focal loss on the wet/dry gate (v7).} Hypothesis: the model calls wet
+pixels dry. Result: \emph{neutral} ($\sim\!0.002$ LB, within noise). The ladder
+explained why --- baseline recall was already $0.77$ and heavy-pixel recall
+$0.97$; detection was never the bottleneck.
+
+\paragraph{Tail-weighted intensity (v8).} Hypothesis: the model under-predicts
+heavy rain. We weighted the log-MSE by $(1+y)^\beta$ with $\beta$ ramped $0\to2$.
+The direction worked --- tail bias moved from $-7.4$ toward $0$, tail-RMSE fell
+$8.9\to5.7$ --- but tile-RMSE got \emph{worse}, $0.31\to0.61$, because the
+false-alarm share of error exploded from $3.5\%$ to $55\%$ and gradients
+destabilised ($\lVert g\rVert_{\max}: 2.5\to12$, then non-finite). The model
+put more rain, in the \emph{wrong pixels}.
+
+\paragraph{Diagnosis.} The per-tile squared error decomposes exactly as
+\begin{equation}
+\underbrace{\tfrac1P\!\sum_p e_p^2}_{\text{MSE}}
+= \underbrace{\bar e^{\,2}}_{\text{amount error}}
++ \underbrace{\operatorname{Var}_p(e_p)}_{\text{placement error}},
+\qquad e_p=\hat y_p - y_p .
+\label{eq:decomp}
+\end{equation}
+On our fold-0 baseline, $\sim\!94\%$ of the error is the placement (variance)
+term. Magnitude weighting attacks $\bar e^2$; the wall says even driving that to
+zero cannot pass $0.677$. \textbf{The lever is placement, and placement is an
+information + architecture problem, not a loss problem.}
+
+\section{Proposal overview}
+
+Two changes, run and measured separately so attribution stays clean:
+
+\begin{description}[leftmargin=1.4em,style=nextline]
+\item[v9a --- information.] Add four night-safe, physically-motivated channels
+that carry ``where'' signal, keeping the v4 architecture and loss frozen.
+Isolates: \emph{was the signal even in the inputs?}
+\item[v9b --- architecture.] A shared per-frame (siamese) encoder with
+multi-scale temporal ``compare'' blocks, at higher internal resolution, using
+the v9a channels. Isolates: \emph{can the model process that signal into
+placement?}
+\end{description}
+
+\subsection{v9a: the four channels}
+
+Selected because they exist on all three sensors and are night-safe, and each
+answers a localisation question (Table~\ref{tab:chan}). Crucially, the band
+\emph{index} differs per satellite --- Meteosat's FCI packs eight solar bands
+first, so its infrared sits at shifted indices; we map by \emph{wavelength}, not
+by fixed index.
+
+\begin{table}[h]\centering\small
+\begin{tabular}{lll}
+\toprule
+Channel & Physical meaning & Placement question \\
+\midrule
+\texttt{wv62} ($6.2\,\mu$m) & upper-tropo water vapour & is the storm fed or dying? \\
+\texttt{co2} ($13.3\,\mu$m) & cloud-top height & rain-making core vs.\ flat anvil? \\
+\texttt{updraft} $=3.9-\text{win}$ & small-ice signature & where is the fresh violent updraft? \\
+\texttt{height} $=\text{win}-13.3$ & tower thickness & second core-vs-anvil cue \\
+\bottomrule
+\end{tabular}
+\caption{v9a channels ($6\to10$ per frame; \texttt{in\_ch} $19\to31$ stacked).}
+\label{tab:chan}
+\end{table}
+
+\section{v9b architecture (full specification)}
+
+Notation: batch $B$, frames $T{=}3$, per-frame channels $C_{\text{in}}{=}10$,
+internal resolution $H{=}W{=}144$, base width $c{=}32$. Weight shapes in PyTorch
+convention $(\text{out},\text{in},k_H,k_W)$.
+
+\begin{figure}[h]\centering
+\begin{tikzpicture}[
+  node distance=6mm,
+  box/.style={draw,rounded corners=2pt,minimum height=8mm,minimum width=20mm,font=\scriptsize,align=center,fill=boxbg},
+  enc/.style={box,fill=blue!8},
+  cmp/.style={box,fill=violet!10},
+  dec/.style={box,fill=orange!12},
+  ar/.style={-{Latex[length=2mm]},thin},
+  sk/.style={-{Latex[length=1.6mm]},dashed,muted}
+]
+\node[box] (fa) {frame A};
+\node[box,right=of fa] (fb) {frame B};
+\node[box,right=of fb] (fc) {frame C};
+\node[enc,below=8mm of fb,minimum width=68mm] (enc) {shared encoder (run $3\times$ via batch-fold)};
+\node[cmp,below=6mm of enc,minimum width=68mm] (cmp) {compare blocks at every scale: $[\,F^C,\,F^C{-}F^B,\,F^B{-}F^A\,]$};
+\node[cmp,below=6mm of cmp,minimum width=40mm] (att) {fuse $\to$ spatial attention ($18{\times}18$)};
+\node[dec,right=14mm of cmp,minimum width=30mm] (dec) {U decoder\\ $+$ two heads};
+\node[dec,below=6mm of dec,minimum width=30mm] (out) {$41{\times}41$ rain map};
+\draw[ar] (fa) -- (enc); \draw[ar] (fb) -- (enc); \draw[ar] (fc) -- (enc);
+\draw[ar] (enc) -- (cmp);
+\draw[ar] (cmp) -- (att);
+\draw[sk] (cmp.east) -- node[above,font=\tiny]{motion-aware skips} (dec.west);
+\draw[ar] (att.east) -| (dec.south);
+\draw[ar] (dec) -- (out);
+\end{tikzpicture}
+\caption{v9b data flow. Frames share one encoder; frames are \emph{compared} at
+every scale (where motion is visible); the bottleneck fuses then attends
+spatially; the decoder's skips now carry motion.}
+\end{figure}
+
+\subsection{Building blocks}
+A \textbf{ConvBlock}$(C_{\text{in}}\!\to\!C_{\text{out}})$ is
+Conv$3{\times}3\to$BN$\to$GELU$\to$Dropout2d$\to$Conv$3{\times}3\to$BN$\to$GELU, with
+\begin{equation}
+P_{\text{CB}}(C_{\text{in}},C_{\text{out}}) = 9\,C_{\text{out}}(C_{\text{in}}+C_{\text{out}}) + 6\,C_{\text{out}}
+\end{equation}
+parameters. A single Conv2d has weight $W\in\R^{C_{\text{out}}\times C_{\text{in}}\times3\times3}$.
+
+\subsection{Input and the siamese batch-fold}
+\begin{equation}
+X\in\R^{B\times T\times C_{\text{in}}\times H\times W}=\R^{B\times3\times10\times144\times144}
+\ \xrightarrow{\text{reshape}}\
+X'\in\R^{3B\times10\times144\times144}.
+\end{equation}
+The reshape is a view (no compute, no weights); it lets the encoder process all
+frames in one pass with \emph{shared} weights.
+
+\subsection{Shared encoder}
+Applied once to $X'$:
+\begin{center}\small
+\begin{tabular}{llll}
+\toprule
+stage & op & output shape & params \\
+\midrule
+$E_1'$ & ConvBlock $10{\to}32$ & $3B\times32\times144\times144$ & 12{,}288 \\
+       & MaxPool & $3B\times32\times72\times72$ & --- \\
+$E_2'$ & ConvBlock $32{\to}64$ & $3B\times64\times72\times72$ & 55{,}680 \\
+       & MaxPool & $3B\times64\times36\times36$ & --- \\
+$E_3'$ & ConvBlock $64{\to}128$ & $3B\times128\times36\times36$ & 221{,}952 \\
+       & MaxPool & $3B\times128\times18\times18$ & --- \\
+$E_4'$ & ConvBlock $128{\to}256$ & $3B\times256\times18\times18$ & 886{,}272 \\
+\bottomrule
+\end{tabular}
+\end{center}
+Encoder total $= 1{,}176{,}192$ parameters. Each level is then unfolded,
+$E_\ell = \text{reshape}(E'_\ell)\in\R^{B\times3\times C_\ell\times H_\ell\times W_\ell}$,
+giving per-frame features $F^A_\ell,F^B_\ell,F^C_\ell$.
+
+\subsection{Compare block (the new module)}
+At each scale $\ell$, with $F^A_\ell,F^B_\ell,F^C_\ell\in\R^{B\times C_\ell\times H_\ell\times W_\ell}$:
+\begin{align}
+D^1_\ell &= F^C_\ell - F^B_\ell, & D^2_\ell &= F^B_\ell - F^A_\ell,\\
+G_\ell &= [\,F^C_\ell;\,D^1_\ell;\,D^2_\ell\,]\in\R^{B\times 3C_\ell\times H_\ell\times W_\ell}, &
+S_\ell &= \text{GELU}\!\big(\text{BN}(W^{\text{cmp}}_\ell * G_\ell)\big),
+\end{align}
+where $W^{\text{cmp}}_\ell\in\R^{C_\ell\times 3C_\ell\times1\times1}$ is a $1{\times}1$
+conv. The fused map $S_\ell$ has \emph{exactly} the single-frame skip shape, so
+the decoder is unchanged. $S_\ell$ = ``the sky now, plus two motion snapshots'':
+a learned, all-band, per-scale generalisation of the hand-made \texttt{tdiff}.
+
+\begin{center}\small
+\begin{tabular}{lllr}
+\toprule
+level & $C_\ell$ & $W^{\text{cmp}}$ shape & params \\
+\midrule
+1 ($144^2$) & 32 & $32\times96\times1\times1$ & 3{,}104 \\
+2 ($72^2$) & 64 & $64\times192\times1\times1$ & 12{,}352 \\
+3 ($36^2$) & 128 & $128\times384\times1\times1$ & 49{,}280 \\
+4 ($18^2$) & 256 & $256\times768\times1\times1$ & 196{,}864 \\
+\midrule
+\multicolumn{3}{l}{compare total} & 261{,}600 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\subsection{Bottleneck: fuse, condition, attend}
+Take $S_4\in\R^{B\times256\times18\times18}$. Add a satellite bias
+(embedding $\mathbf E\in\R^{3\times16}$, projection $W_p\in\R^{256\times16}$):
+\begin{equation}
+b = S_4 + \big(W_p\,\mathbf E[\text{sat\_id}]\big)[:,:,\text{None},\text{None}].
+\end{equation}
+Tokenise into $N=18\times18=324$ tokens of dim $D=256$, add a learned positional
+embedding $P\in\R^{1\times324\times256}$ ($82{,}944$ params), and apply two
+pre-norm transformer blocks with $h{=}8$ heads ($d_h{=}32$):
+\begin{align}
+t &\leftarrow t + \text{MHA}(\text{LN}(t)), & t &\leftarrow t + \text{MLP}(\text{LN}(t)),\\
+\text{head}_i &= \text{softmax}\!\Big(\tfrac{Q_iK_i^\top}{\sqrt{32}}\Big)V_i, &
+Q&=tW_Q,\;K=tW_K,\;V=tW_V,
+\end{align}
+with $W_Q,W_K,W_V,W_O\in\R^{256\times256}$ and MLP $256\!\to\!512\!\to\!256$.
+Attention total $\approx 1{,}054{,}208$ params.
+
+\note{Design note. We fuse first then attend over $324$ spatial tokens, rather
+than ``space--time'' attention over $T\!\cdot\!N=972$ tokens (which costs
+$9\times$ the attention matmul). Justification: cloud motion is $5$--$18$\,km per
+frame gap, i.e.\ $0.2$--$0.75$ of a $24$\,km bottleneck cell --- \emph{sub-cell}.
+Cross-time attention at the bottleneck has nothing to resolve; the frames
+already ``talked'' via the compare blocks at the high-resolution levels where
+motion \emph{is} visible. Increasing heads $4\to8$ is free: $W_{Q,K,V,O}$ are
+$256\times256$ regardless of head count.}
+
+\subsection{Decoder and heads (unchanged, but skips now carry motion)}
+\begin{center}\small
+\begin{tabular}{llll}
+\toprule
+stage & op & output shape & params \\
+\midrule
+up3 & ConvT $256{\to}128$ & $B\times128\times36\times36$ & 131{,}200 \\
+    & concat $S_3$ & $B\times256\times36\times36$ & --- \\
+dec3 & ConvBlock $256{\to}128$ & $B\times128\times36\times36$ & 443{,}136 \\
+up2 & ConvT $128{\to}64$ & $B\times64\times72\times72$ & 32{,}832 \\
+    & concat $S_2$ & $B\times128\times72\times72$ & --- \\
+dec2 & ConvBlock $128{\to}64$ & $B\times64\times72\times72$ & 110{,}976 \\
+up1 & ConvT $64{\to}32$ & $B\times32\times144\times144$ & 8{,}224 \\
+    & concat $S_1$ & $B\times64\times144\times144$ & --- \\
+dec1 & ConvBlock $64{\to}32$ & $B\times32\times144\times144$ & 27{,}840 \\
+\bottomrule
+\end{tabular}
+\end{center}
+Two heads (Conv$3{\times}3\,32{\to}16\to$GELU$\to$Conv$1{\times}1\,16{\to}1$) produce a gate
+logit $\ell$ and a non-negative intensity $z=\text{softplus}(\cdot)$; the log-space
+prediction is $\hat r_{144}=\sigma(\ell)\odot z$, then both are averaged to
+$41\times41$.
+
+\subsection{Weight sharing, mathematically}
+Because one weight $W$ processes all three frames, backprop sums the gradient
+over the three forward paths,
+\begin{equation}
+\frac{\partial L}{\partial W} = \sum_{\tau\in\{A,B,C\}}\left.\frac{\partial L}{\partial W}\right|_{\text{frame }\tau},
+\end{equation}
+which autograd performs automatically under the batch-fold. This is exactly what
+makes the difference maps $F^C-F^B$ meaningful: subtracting features computed by
+\emph{different} filters would be noise.
+
+\section{Budgets}
+
+\begin{table}[h]\centering\small
+\begin{tabular}{lrl}
+\toprule
+block & v9b params & vs.\ v4 \\
+\midrule
+encoder & 1{,}176{,}192 & enc1 shrinks ($10$ vs $19$ inputs) \\
+compare blocks (new) & 261{,}600 & $+261{,}600$ \\
+bottleneck emb/proj & 4{,}400 & = \\
+positional embedding & 82{,}944 & $+46{,}080$ ($324$ vs $144$ tokens) \\
+attention (2 blocks) & 1{,}054{,}208 & = ($8$ heads free) \\
+decoder (up $+$ blocks) & 754{,}208 & = \\
+heads & 9{,}282 & = \\
+\midrule
+\textbf{total} & $\approx$ \textbf{3.34\,M} & within the $1.5$--$6$\,M budget \\
+\bottomrule
+\end{tabular}
+\caption{Parameter budget. The redesign is nearly parameter-neutral; the new
+capability comes from \emph{structure}, not size --- important given the
+disjoint-climate generalisation problem.}
+\end{table}
+
+\paragraph{Compute / memory.} The encoder runs on $3B$ maps at
+$(144/96)^2=2.25\times$ resolution, so its FLOPs scale $\approx 3\times2.25=6.75\times$
+the v4-at-96 encoder; the decoder $\times2.25$. Activation memory is dominated by
+$E_1'\in\R^{3B\times32\times144\times144}$; expect \texttt{batch\_size}
+$50\to16$--$24$. Fallback: \texttt{img}$=128$ (bottleneck $16\times16$) keeps most
+of the gain at $1.78\times$ the spatial cost.
+
+\section{Experiment protocol and diagnostics}
+
+\paragraph{One knob per run.} v9a changes only the channels (loss frozen at v4);
+v9b adds only the architecture (same channels as v9a). Same fold split, seeds,
+and normalisation scheme throughout. Fold~0 first, paired against recorded v4/v7
+ladders; deltas under $\sim\!0.003$ tile-RMSE are within fold-0 noise, so the
+sensitive reads are the \emph{placement share} and \emph{per-satellite}
+asymmetry, not the headline RMSE.
+
+\paragraph{The headline diagnostic.} Both runs log the amount/placement split of
+Eq.~\eqref{eq:decomp} per tile. Success $=$ the placement share drops, the
+false-alarm share (\texttt{dry\_se\_frac}) drops at the tuned threshold, and
+recall stays roughly flat (loss unchanged). Because higher-resolution native data
+only benefits GOES/Meteosat (Himawari is already upsampled), a genuine
+resolution effect should show those two satellites improving \emph{more} than
+Himawari --- Himawari is a built-in control.
+
+\paragraph{Decision tree.}
+\begin{center}\small
+\begin{tabular}{ll}
+\toprule
+fold-0 outcome & verdict $\to$ next move \\
+\midrule
+v9a placement$\downarrow$, v9b $\downarrow$ more & info + architecture both real $\to$ all 5 folds, then temporal (v9c) \\
+v9a flat, v9b helps & channels weren't the constraint, structure was $\to$ visible band, v9c \\
+v9a helps, v9b flat & resolution not binding $\to$ pursue temporal fusion at $96$ \\
+both flat, placement unmoved & inputs aren't the limiter $\to$ displacement-tolerant loss / advection prior \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\section{Conclusion}
+
+Three independent lines of evidence --- the oracle wall, the neutral focal run,
+and the counter-productive tail-weighting run --- converge on one conclusion: the
+remaining score lives in \emph{within-tile placement}, and no loss reweighting
+reaches it. v9a tests whether the localisation signal is in the inputs; v9b gives
+the model the structure to turn that signal into correctly-placed rain, by
+sharing weights across frames and comparing them at the resolution where cloud
+motion is actually visible --- all at a near-neutral parameter cost, which
+matters because raw capacity overfits the disjoint test climates. The next step,
+if v9a+v9b confirm placement is moving, is to make motion \emph{active} (an
+advection/warping prior) and to grade it with a displacement-tolerant loss.
+
+\end{document}

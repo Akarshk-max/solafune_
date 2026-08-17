@@ -1,0 +1,213 @@
+\chapter{MP-MoE --- Split Between Existing Physics Models}\label{ch:mpmoe}
+
+\begin{center}\small
+\emph{MP-MoE: Matrix Profile-Guided Mixture of Experts for Precipitation Forecasting},
+arXiv:2603.25046. \url{https://arxiv.org/pdf/2603.25046}
+\end{center}
+
+\noindent Two ideas here are worth our attention: the experts are not neural networks at all,
+and the loss deliberately forgives small timing errors in order to stop the model flattening
+its peaks.
+
+\section{The problem in one page}
+In operational forecasting you often have several physics-based models --- WRF with various
+settings, GFS, ICON, COMS --- all forecasting the same rainfall and all disagreeing. The
+classical response is to average them, which reliably produces a forecast blander than any
+individual member.
+
+MP-MoE instead trains a router to decide, per situation, which physics model to trust.
+
+\subsection{The double penalty, and peak-shaving}
+The paper's core complaint is one we met in Chapter~\ref{ch:metrics}. Suppose a model forecasts
+a downpour correctly in shape and magnitude but two hours early. Under pointwise MSE it is
+punished twice --- once for predicting rain when it was dry, once for predicting dry when it
+rained. It would have scored better by forecasting a mild drizzle across the whole window.
+
+\begin{keyidea}
+Pointwise losses systematically teach models to suppress peaks --- \emph{peak-shaving}. The
+model learns that confident, sharp, slightly-mistimed forecasts are punished worse than vague
+ones. Since flood warning depends entirely on peaks, this is a serious failure, and it is a
+failure of the \emph{loss}, not the model.
+\end{keyidea}
+
+\section{The data journey}
+Two Vietnamese river basins: Ban Nhung (mountainous, 0--2400\,m, orographic rain) and Song
+Chay (dense river network, over 2000\,mm/year, convective).
+
+\begin{center}\small
+\begin{tabular}{@{}ll@{}}
+\toprule
+Router input & large-scale GFS variables (humidity, wind components) \\
+Experts & NWP members: WRF (MIT, LING, LINBMJ, ETAKF, ETAG3, ETABMJ), COMS, GFS, ICON \\
+Truth & rain gauge observations \\
+Preprocessing & Z-score normalisation; chronological 7:3 split \\
+Windows & subsequence length $m = 3$\,h; maximum shift $\Delta = 3$\,h \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\begin{plainwords}
+The experts here are \emph{not learned}. They are pre-existing supercomputer weather
+simulations. The only thing trained is the small router that decides which to believe. That
+is a remarkably cheap kind of mixture-of-experts --- and it is directly relevant to us,
+because we already have several trained model variants sitting on disk.
+\end{plainwords}
+
+\section{The architecture}
+\begin{figure}[h]\centering
+\begin{tikzpicture}[node distance=5mm and 9mm]
+\node[data] (gfs) {GFS large-scale\\features $X_t$};
+\node[gate, right=of gfs] (g) {4-layer MLP\\+ softmax\\$p_{k,t}$};
+\node[expert, above right=7mm and 11mm of g] (e1) {WRF variants\\\scriptsize(fixed)};
+\node[expert, right=11mm of g] (e2) {GFS / ICON\\\scriptsize(fixed)};
+\node[expert, below right=7mm and 11mm of g] (e3) {COMS\\\scriptsize(fixed)};
+\node[block, right=32mm of g] (mix) {$\sum_k p_{k,t}E_{k,t}$};
+\node[data, right=of mix] (out) {$\hat Y_t$};
+\node[loss, below=9mm of mix] (l) {$(1{-}\lambda)\mathcal L_{\text{MSE}} + \lambda\mathcal L_{\text{MP}}$};
+\draw[arr] (gfs)--(g);
+\draw[arr] (e1)--(mix); \draw[arr] (e2)--(mix); \draw[arr] (e3)--(mix);
+\draw[arr] (g)--(mix); \draw[arr] (mix)--(out);
+\draw[arr,dashed] (out)--(l);
+\end{tikzpicture}
+\caption{MP-MoE. The experts are pre-existing physics simulations; only the gate is trained.}
+\end{figure}
+
+\begin{equation}
+p_{k,t}=\frac{\exp(G_k(X_t))}{\sum_{j=1}^{K}\exp(G_j(X_t))},
+\qquad
+\hat Y_t=\sum_{k=1}^{K}p_{k,t}\,E_{k,t}
+\end{equation}
+
+\begin{symbols}
+\begin{tabular}{@{}ll@{}}
+$X_t$ & large-scale atmospheric features at time $t$ \\
+$G_k(X_t)$ & the gate network's raw score for expert $k$ \\
+$p_{k,t}$ & softmax weight for expert $k$ --- all weights sum to 1 \\
+$E_{k,t}$ & the $k$-th NWP model's rainfall forecast \\
+$K$ & number of NWP members \\
+$\hat Y_t$ & final blended forecast \\
+\end{tabular}
+\end{symbols}
+
+\begin{plainwords}
+Straightforward softmax gating (Chapter~\ref{ch:arch}). The gate looks at the broad weather
+situation and outputs a set of trust weights. In a monsoon regime it might favour one WRF
+configuration; in a convective regime another. The classical ensemble mean is the special
+case where all $p_k$ are fixed at $1/K$ --- MP-MoE simply makes them situation-dependent.
+\end{plainwords}
+
+\section{The Matrix Profile loss --- forgiving small timing errors}
+Each expert's recent 3-hour trajectory is compared against every 3-hour window of observations
+within $\pm3$ hours, and the \emph{best} match is kept:
+
+\begin{equation}
+D_{\min}(\mathbf E_k,\mathbf Y)=\min_{\tau\in[t-\Delta,\;t+\Delta]}
+\big\lVert \mathbf w^{E}_{k,t}-\mathbf w^{Y}_{\tau}\big\rVert_2
+\end{equation}
+
+\begin{symbols}
+\begin{tabular}{@{}ll@{}}
+$\mathbf w^{E}_{k,t}$ & expert $k$'s forecast over the last $m=3$ hours: $[e_{k,t-2},e_{k,t-1},e_{k,t}]$ \\
+$\mathbf w^{Y}_{\tau}$ & the observed 3-hour window ending at time $\tau$ \\
+$\tau$ & a candidate alignment time, searched over $t\pm3$\,h \\
+$\lVert\cdot\rVert_2$ & Euclidean distance between the two 3-number sequences \\
+$\min_\tau$ & keep only the best-matching alignment \\
+$D_{\min}$ & the resulting "how wrong in shape" score \\
+\end{tabular}
+\end{symbols}
+
+\begin{plainwords}
+Instead of "were you right at exactly 3\,pm?", the question becomes "does your three-hour
+pattern match reality at \emph{any} nearby three-hour stretch?" A forecast that is right but
+two hours early now scores well, because the search over $\tau$ finds the alignment where it
+matches.
+
+Two design details matter. It uses \textbf{unnormalised} Euclidean distance --- the standard
+Matrix Profile normalises away magnitude to compare pure shape, which here would let a model
+get the pattern right at half the intensity and escape penalty. Keeping magnitude means
+volume errors still count.
+
+And because both the expert forecasts and the observations are \emph{fixed inputs},
+$D_{\min}$ can be computed once, in advance, as a constant. There is no need to
+differentiate through the $\min$ --- a considerable practical simplification.
+\end{plainwords}
+
+\begin{worked}
+Expert forecast over 3 hours: $[0, 10, 20]$\,mm --- rain building.
+Observed, ending at $t$: $[10, 20, 5]$ --- the rain came and went earlier.
+
+Aligned at $\tau = t$: $\lVert[0,10,20]-[10,20,5]\rVert = \sqrt{100+100+225} = 20.6$. Bad.
+
+Aligned at $\tau = t+1$, where the observation window is $[0,10,20]$: distance $= 0$. Perfect.
+
+$D_{\min} = 0$. The expert had the event exactly right, one hour off. Pointwise MSE would
+have charged it 20.6; the MP term charges nothing. That difference is what stops the gate
+from learning to prefer bland forecasters.
+\end{worked}
+
+\section{The combined loss}
+\begin{align}
+\mathcal L_{\text{total}}&=(1-\lambda)\,\mathcal L_{\text{MSE}}+\lambda\,\mathcal L_{\text{MP}},
+\qquad \lambda = 0.6 \text{ optimal}\\
+\mathcal L_{\text{MSE}}&=\tfrac1N\sum_i (Y_i-\hat Y_i)^2\\
+\mathcal L_{\text{MP}}&=\tfrac1N\sum_t\sum_k P_{k,t}\,D_{\min}(\mathbf E^{(t)}_k,\mathbf Y^{(t)})
+\end{align}
+
+\begin{plainwords}
+Both terms are needed, and the ablation proves it. MSE alone gives peak-shaving. The MP term
+alone lets the model distort timing freely, since everything is forgiven within $\pm3$ hours
+--- the ablation shows a 32\% deterioration on one basin without MSE. The MP term is weighted
+by $P_{k,t}$, the gate's own trust, so an expert the gate ignores contributes little
+structural penalty.
+\end{plainwords}
+
+\section{Results}
+\begin{center}\small
+\begin{tabular}{@{}lrrrr@{}}
+\toprule
+Ban Nhung basin & MAE$_{1h}$ $\downarrow$ & MAE$_{48h}$ $\downarrow$ & DTW $\downarrow$ & CSI-M $\uparrow$ \\
+\midrule
+Best physics model (ETABMJ) & 0.592 & 20.078 & 1928.4 & 0.121 \\
+Best classical baseline (QRA) & 0.440 & 19.734 & 1117.9 & 0.012 \\
+LSTM & 0.584 & 23.271 & 997.0 & 0.024 \\
+\textbf{MP-MoE ($\lambda=0.6$)} & \textbf{0.357} & \textbf{13.764} & \textbf{805.0} & \textbf{0.216} \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\begin{jargon}
+\textbf{DTW} (Dynamic Time Warping) --- distance between two time series allowing stretching
+along the time axis; measures whether the \emph{shape} is right. \textbf{CSI-M} --- CSI
+averaged over thresholds 1, 3 and 5\,mm. \textbf{QRA} (Quantile Regression Averaging) --- a
+standard statistical ensemble method.
+\end{jargon}
+
+\begin{plainwords}
+Look at CSI-M for QRA: 0.012, versus 0.121 for the single best physics model. The classical
+statistical blend is nearly \emph{ten times worse at detecting events} than one raw physics
+model, despite having competitive MAE. This is peak-shaving quantified --- averaging produced
+low average error and destroyed the model's ability to signal an event. MP-MoE reaches 0.216,
+better than any individual member.
+\end{plainwords}
+
+Sensitivity to $\lambda$: low $\lambda$ (MSE-dominated) gives good hourly MAE but CSI-M
+collapses to 0.06--0.08. High $\lambda$ risks unphysical time-warping. 0.6 balances them.
+
+\begin{lesson}
+Two transferable ideas, one caution.
+
+\textbf{1. A gate can select among frozen models we already have.} We possess several trained
+variants. A small gate --- trained on cheap features, with everything else frozen --- could
+blend them per input. This is inexpensive to try and adds few parameters, though the gate is
+still a learned component and therefore still a transfer risk.
+
+\textbf{2. Peak-shaving is a loss problem, not a model problem.} If our base model
+under-predicts extremes, part of the cause may be our loss, and no expert architecture will
+fully fix a loss that rewards blandness.
+
+\textbf{The caution --- do not copy the temporal tolerance directly.} Their $\pm3$-hour search
+exists because NWP timing errors are large. Our established finding is that motion at our
+grid scale is sub-pixel and that shifting fields hurts. The \emph{spatial} analogue is what
+would apply: allow a $\pm1$-pixel tolerance when scoring, so a correct storm one pixel off is
+not double-penalised. Like theirs, it can be precomputed as a static per-sample weight.
+\end{lesson}

@@ -1,0 +1,32 @@
+device   : cuda | KAGGLE: True | amp: True
+train_dir: /kaggle/input/datasets/akarshkumarshukla/tr-data
+eval_dir : /kaggle/input/datasets/akarshkumarshukla/eval-data
+train_csv: /kaggle/input/datasets/akarshkumarshukla/tr-data/train_dataset.csv
+eval_csv : /kaggle/input/datasets/akarshkumarshukla/eval-data/evaluation_target.csv
+norm     : rankgauss | folds: [0, 1, 2, 3, 4]
+dropped 235 zero-frame rows -> 40451 rows
+satellite_target  goes  himawari  meteosat  rows  locations
+fold                                                       
+0                 1440      1488      6976  9904          3
+1                 2928      2926      1464  7318          4
+2                 2928      2926      2840  8694          5
+3                 1488      2926      2830  7244          4
+4                 1488      2926      2877  7291          4
+device   : cuda
+train_dir: /kaggle/input/datasets/akarshkumarshukla/tr-data
+ckpt     : /kaggle/input/models/akarshkumarshukla/model-1/pytorch/default/1/v4_f0_best.pth
+stats    : /kaggle/input/datasets/akarshkumarshukla/band-stats/BAND_STATS_V4.json | norm: rankgauss
+fold 0 val: 9904 rows (3 locations)
+baseline OOF: 100%
+ 199/199 [06:48<00:00,  1.90s/it]
+tuned drizzle (fold 0) = 0.130
+=== BASELINE (focal OFF) fold 0 @ drizzle=0.130 ===
+  RUNG 1  gate : recall 0.768 | precision 0.476 | F1 0.588 | bias 1.61 | tail-recall 0.966
+  RUNG 3  error: false-alarm(dry) 6.2% | missed-rain 5.7% | wet 93.8% | FA-rmse 0.170
+  RUNG 4  tile RMSE 0.2970
+    himawari : recall 0.004 | FA 30.0% | miss 70.0% | tile 0.0106
+    goes     : recall 0.796 | FA 3.7% | miss 3.9% | tile 0.8060
+    meteosat : recall 0.758 | FA 8.0% | miss 7.0% | tile 0.2531
+
+--> compare these numbers against the focal arm's section-10b printout,
+    fold 0 vs fold 0 (same held-out tiles): recall up + miss down = focal working.

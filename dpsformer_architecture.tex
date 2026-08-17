@@ -1,0 +1,619 @@
+\documentclass[11pt,a4paper]{article}
+
+\usepackage[margin=2.3cm]{geometry}
+\usepackage{amsmath,amssymb,amsthm}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{xcolor}
+\usepackage{graphicx}
+\usepackage[hidelinks]{hyperref}
+\usepackage{fancyvrb}
+\usepackage{enumitem}
+\usepackage{tcolorbox}
+
+\newcommand{\R}{\mathbb{R}}
+\newcommand{\shape}[1]{\ensuremath{\left[#1\right]}}
+\newcommand{\Conv}{\operatorname{Conv}}
+\newcommand{\LN}{\operatorname{LayerNorm}}
+\newcommand{\GELU}{\operatorname{GELU}}
+\newcommand{\ReLU}{\operatorname{ReLU}}
+\newcommand{\softmax}{\operatorname{softmax}}
+\newcommand{\softplus}{\operatorname{softplus}}
+\newcommand{\sigmoid}{\sigma}
+\newcommand{\Concat}{\operatorname{Concat}}
+\newcommand{\Linear}{\operatorname{Linear}}
+\newcommand{\Up}{\operatorname{Upsample}}
+\newcommand{\Pool}{\operatorname{AvgPool}}
+\newcommand{\BCE}{\operatorname{BCE}}
+
+\newtcolorbox{plainbox}[1]{colback=blue!4,colframe=blue!40,title=#1,fonttitle=\bfseries}
+\newtcolorbox{warnbox}[1]{colback=orange!7,colframe=orange!60,title=#1,fonttitle=\bfseries}
+\newtcolorbox{okbox}[1]{colback=green!5,colframe=green!45,title=#1,fonttitle=\bfseries}
+
+\title{\textbf{v25 Architecture and Build Specification}\\[4pt]
+\large A DPSformer intensity tower gated by a UNet placement head,\\
+for satellite rainfall nowcasting}
+\author{Rainfall nowcasting project}
+\date{24 July 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+\noindent
+This is the complete, buildable specification of the \textbf{v25} model. It describes every
+module, every tensor shape from the \shape{B,31,144,144} input to the \shape{B,1,41,41}
+output, and the two training losses. It is written so a reader with no machine-learning
+background can follow the full data path and verify there are no gaps.
+
+The model has \textbf{two modules}: a \emph{placement} UNet producing a probability of rain
+$p_1$, and an \emph{intensity} module (a DPSformer) producing a rainfall magnitude $M$. The
+final prediction is $p_1 \cdot M$, averaged down to the target grid. Two losses only:
+weighted BCE on placement, and log-RMSE on intensity.
+
+This document supersedes the earlier draft: the backbone$\rightarrow$spatial wiring is
+corrected, the encoder resolutions are changed to $72/36/18/9$, the head is a continuous
+scalar regressor (not a classifier), and the loss section is included.
+\end{abstract}
+
+\tableofcontents
+\newpage
+
+%=====================================================================
+\section{Why this design (one page of context)}
+
+Two previous models were diagnosed in detail; the conclusions that shaped v25 are:
+
+\begin{enumerate}[leftmargin=1.5em]
+  \item \textbf{The error is in the tail.} $0.43\%$ of pixels (rain $>5$ mm/hr) carry
+        $74\%$ of the total squared error. A heavy-rain specialist is the right target.
+  \item \textbf{Placement is fine; intensity is broken.} The old placement head was already
+        good. The old intensity path could not emit values above $\sim 10$ mm/hr at all --
+        its output was compressed. So v25 keeps a placement head and \emph{replaces the
+        intensity path} with DPSformer's high-resolution design.
+  \item \textbf{A single additive correction degenerates.} The previous corrector learned a
+        near-constant multiplier ($\times 2.3$ everywhere), which inflated dry pixels. v25
+        therefore predicts intensity \emph{directly}, not as a residual, and never applies a
+        correction to a pixel the placement head calls dry.
+\end{enumerate}
+
+\begin{plainbox}{The core idea DPSformer contributes}
+Heavy rain is rare and physically small (a storm core is a few pixels wide). A standard
+network repeatedly shrinks the image to understand large weather systems, but shrinking
+averages a small core into the calm around it and destroys it before any decision is made.
+DPSformer runs a \emph{second} pathway that never shrinks, preserving exactly the fine
+detail the main pathway loses. The two are then merged.
+\end{plainbox}
+
+%=====================================================================
+\section{Notation: a primer}
+\label{sec:notation}
+
+\subsection{Tensors}
+A \emph{feature map} $X \in \R^{C \times H \times W}$ is a stack of $C$ images, each $H$ tall
+and $W$ wide. Index $c$ picks a channel; $(i,j)$ picks a pixel. A \emph{batch} prepends a
+dimension $B$: $X \in \R^{B \times C \times H \times W}$. A colour photo is $C=3$; our
+satellite input is $C=31$ (three time frames of several wavelength bands plus engineered
+channels). The vector $X(:,i,j) \in \R^C$ is the network's \emph{description of that pixel}.
+
+\subsection{The elementary operations}
+
+\paragraph{Linear map.} For $\mathbf{x}\in\R^{C_{\text{in}}}$, weights
+$W\in\R^{C_{\text{out}}\times C_{\text{in}}}$, bias $\mathbf b$:
+$\Linear(\mathbf x) = W\mathbf x + \mathbf b$. Every output is a learned weighted sum of all
+inputs.
+
+\paragraph{Convolution.} Slides a $k\times k$ kernel across the image with stride $s$ and
+padding $p$:
+\begin{equation}
+\Conv(X)(c_o,i,j)=\sum_{c}\sum_{a=0}^{k-1}\sum_{b=0}^{k-1}
+   W(c_o,c,a,b)\,X(c,\,si{+}a{-}p,\,sj{+}b{-}p)+\beta(c_o),
+\label{eq:conv}
+\end{equation}
+with output size
+\begin{equation}
+H_{\text{out}}=\Big\lfloor\tfrac{H+2p-k}{s}\Big\rfloor+1 .
+\label{eq:convsize}
+\end{equation}
+Reusing the same kernel everywhere makes it cheap and \emph{translation equivariant}.
+Setting $s=2$ halves the resolution (\emph{downsampling}).
+
+\paragraph{Nonlinearities} (applied per number):
+\begin{equation}
+\ReLU(x)=\max(0,x),\quad
+\GELU(x)=x\,\Phi(x),\quad
+\sigmoid(x)=\tfrac{1}{1+e^{-x}}\in(0,1),\quad
+\softplus(x)=\log(1+e^{x})\ge 0 .
+\end{equation}
+$\Phi$ is the standard-normal CDF. $\softplus$ is important here: it forces an output to be
+non-negative and \emph{unbounded above}, which is exactly what a rainfall value must be.
+
+\paragraph{Softmax} turns a vector into a probability distribution:
+$\softmax(\mathbf z)_k = e^{z_k}/\sum_j e^{z_j}$.
+
+\paragraph{Layer norm} rescales each pixel's description to zero mean, unit variance, then a
+learned scale and shift. It stabilises training.
+
+%=====================================================================
+\section{Architecture at a glance}
+
+\begin{Verbatim}[fontsize=\small,frame=single,framesep=6pt]
+   x [31,144,144]
+     |
+     |---> MODULE 1: PLACEMENT UNet ----------------------> p1 [1,144,144]   P(wet)
+     |
+     +---> MODULE 2: INTENSITY DPSformer
+              BACKBONE (downsamples 72->36->18->9)  ---.
+                 |  |   |   |                          |
+                 |  Conv tap (stage1)          central UpBlock (stages 2,3,4)
+                 |     \                              /
+                 |      +---> SPATIAL BRANCH (fixed 72) ---> F_s [Cs,72,72]
+                 |                       |
+                 |                       +--> AUX HEAD -> M_s  (training only, discarded)
+                 +---> decoder --------------------------> F_b [Cd,72,72]
+                                 F_b, F_s --> FUSION --> Z' --> MAIN HEAD -> M [1,72,72]
+
+   FINAL:  M ->upsample 144-> (x p1) -> AvgPool 41 -> pred [1,41,41]
+\end{Verbatim}
+
+\noindent
+Everything below fills in each box exactly, with shapes.
+
+%=====================================================================
+\section{Shared building blocks}
+
+\subsection{Overlap Patch Embedding (OPE)}
+\label{sec:ope}
+A strided convolution then layer-norm, used at the start of every stage:
+\begin{equation}
+\text{OPE}_{k,s,p}(X)=\LN\big(\Conv_{k\times k}^{\text{stride }s,\ \text{pad }p}(X)\big).
+\label{eq:ope}
+\end{equation}
+``Overlap'' means $k>s$, so adjacent windows share pixels and no seams appear.
+
+\subsection{Efficient Self-Attention (the modified attention)}
+\label{sec:attn}
+Flatten the map to $N=HW$ tokens $X\in\R^{N\times C}$. Standard attention forms queries,
+keys, values and computes
+\begin{equation}
+\operatorname{Attn}(Q,K,V)=\softmax\!\Big(\tfrac{QK^{\!\top}}{\sqrt d}\Big)V,
+\qquad Q=XW_Q,\ K=XW_K,\ V=XW_V .
+\label{eq:attn}
+\end{equation}
+The score matrix $QK^{\!\top}$ is $N\times N$: every token compares to every token, so each
+token's new description is a relevance-weighted average of all others. This lets a pixel
+consult a moisture signature far away in a single step -- the reason attention suits
+weather. Its cost is $O(N^2C)$, which is unaffordable at high resolution.
+
+\paragraph{The fix.} Every output pixel needs a query, but the keys/values (the ``library''
+being consulted) can be coarser, because neighbouring pixels are redundant. So keys and
+values -- only they -- are shrunk by a factor $r$ before attention:
+\begin{equation}
+K'=\Linear(Cr^2\!\to\!C)\big(\text{reshape}_r(K)\big),\quad
+V'=\Linear(Cr^2\!\to\!C)\big(\text{reshape}_r(V)\big),
+\label{eq:sra}
+\end{equation}
+\begin{equation}
+\boxed{\ \operatorname{EffAttn}(X)=\softmax\!\Big(\tfrac{QK'^{\top}}{\sqrt d}\Big)V'\ }
+\qquad\text{cost }O\!\big(\tfrac{N^2C}{r^2}\big).
+\label{eq:effattn}
+\end{equation}
+In code this is a strided conv on the tokens followed by $\LN$. Run $h$ times in parallel
+(\emph{heads}) with independent weights.
+
+\subsection{Mix-FFN}
+\label{sec:mixffn}
+Attention alone has no sense of \emph{where} anything is (shuffle the tokens and outputs
+shuffle identically). Mix-FFN injects position implicitly with a $3\times3$ depthwise
+convolution inside the feed-forward network, so no positional-encoding table is needed at
+any resolution:
+\begin{equation}
+\operatorname{MixFFN}(X)=\Linear_2\!\big(\GELU(\Conv^{\text{dw}}_{3\times3}(\Linear_1(X)))\big)+X,
+\label{eq:mixffn}
+\end{equation}
+with expansion ratio $\rho=4$. The ``$+X$'' is a residual: the block learns a correction to
+its input.
+
+\subsection{Transformer Block}
+\label{sec:block}
+\begin{align}
+X' &= X + \operatorname{EffAttn}(\LN(X)) &&\text{(mix info \emph{between} pixels)}\\
+X''&= X' + \operatorname{MixFFN}(\LN(X')) &&\text{(refine each pixel on its own)}
+\end{align}
+Every transformer alternates ``look around'' then ``think''. That is the whole pattern.
+
+%=====================================================================
+\section{Module 2a: the Backbone encoder (resolutions \texorpdfstring{$72/36/18/9$}{72/36/18/9})}
+\label{sec:backbone}
+
+Four stages. The first embedding uses \textbf{stride 2} (not the usual stride 4), so the
+pyramid starts one level finer than a stock SegFormer and stops at $H/16$:
+
+\begin{center}
+\begin{tabular}{@{}llccc@{}}
+\toprule
+\textbf{Stage} & \textbf{Patch embed} & \textbf{Resolution} & \textbf{$H/$} & \textbf{Channels} \\
+\midrule
+1 & $k{=}7,\ s{=}2,\ p{=}3$ & $144 \to \mathbf{72}$ & $H/2$ & $32$ \\
+2 & $k{=}3,\ s{=}2,\ p{=}1$ & $72 \to \mathbf{36}$   & $H/4$ & $64$ \\
+3 & $k{=}3,\ s{=}2,\ p{=}1$ & $36 \to \mathbf{18}$   & $H/8$ & $160$ \\
+4 & $k{=}3,\ s{=}2,\ p{=}1$ & $18 \to \mathbf{9}$    & $H/16$ & $256$ \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+Each resolution follows from Eq.~\eqref{eq:convsize}; all are exact integers
+($144\to72\to36\to18\to9$), so there is no rounding anywhere. Each stage runs $2$ Transformer
+Blocks. Reduction ratios are raised to match the higher resolution:
+$r = 16/8/4/2$ for stages $1/2/3/4$.
+
+The backbone outputs are the four stage feature maps $F_1,\dots,F_4$ at $72/36/18/9$.
+
+\begin{warnbox}{Trade-off you are accepting}
+Stopping at $9\times9$ ($H/16$) instead of $5\times5$ ($H/32$) means the deepest stage sees
+a smaller area, so global context is slightly reduced in exchange for more detail. Every
+stage also holds $4\times$ more tokens than the stock design, so the backbone is $\sim4\times$
+heavier; the raised $r$ values offset the attention cost. If heavy-rain skill turns out to
+need the wider view, add a 5th stage $9\to5$.
+\end{warnbox}
+
+%=====================================================================
+\section{Module 2b: the cross-wiring (backbone \texorpdfstring{$\rightarrow$}{->} spatial)}
+\label{sec:wiring}
+
+\textbf{This is the connection the earlier draft got wrong.} The spatial branch is
+\emph{not} an independent tower reading the raw input. It reads backbone features, and it is
+fed at every scale:
+
+\begin{center}
+\begin{tabular}{@{}lll@{}}
+\toprule
+\textbf{Source} & \textbf{Path} & \textbf{Into} \\
+\midrule
+Backbone stage 1 ($72$) & \textbf{Conv} (channel change only; same $72$) & spatial block 1 \\
+Backbone stage 2 ($36$) & \textbf{central UpBlock}: upsample $\to 72$ & spatial block 2 \\
+Backbone stage 3 ($18$) & \textbf{central UpBlock}: upsample $\to 72$ & spatial block 3 \\
+Backbone stage 4 ($9$)  & \textbf{central UpBlock}: upsample $\to 72$ & spatial block 4 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+Because the backbone now starts at $72$ (stride-2 embedding), backbone stage 1 and the
+spatial branch are at the \emph{same} resolution, so the Conv tap is a pure channel change --
+no upsampling. The three deeper stages are upsampled to $72$ by the central UpBlock and
+injected into the corresponding spatial blocks.
+
+The UpBlock is the standard decoder unit -- MLP then bilinear upsample:
+\begin{equation}
+\text{UpBlock}(F)=\Up_{(72,72)}\big(\Linear(F)\big).
+\label{eq:upblock}
+\end{equation}
+
+\begin{warnbox}{Honest note on this figure detail}
+The paper's Fig.~7 shows one central UpBlock feeding the spatial branch; whether each
+backbone stage is injected into its \emph{own} spatial block (as written above) or aggregated
+and injected once is not fully unambiguous from the figure. The per-block injection is our
+reading and our build choice; the exact injection operator (add vs.\ concatenate before the
+block) is a knob (\S\ref{sec:config}).
+\end{warnbox}
+
+%=====================================================================
+\section{Module 2c: the Spatial Branch (fixed \texorpdfstring{$72\times72$}{72x72})}
+\label{sec:spatial}
+
+The spatial branch runs $n_s=4$ Transformer Blocks at a \textbf{fixed $72\times72$},
+performing \emph{no downsampling}. Before each block, the corresponding backbone feature
+(\S\ref{sec:wiring}) is injected:
+\begin{equation}
+G_0 = \Conv(F_1),\qquad
+G_i = \text{Block}_i\big(G_{i-1} \oplus \text{UpBlock}(F_{i+1})\big),\quad i=1,2,3,
+\end{equation}
+\begin{equation}
+G_4 = \text{Block}_4(G_3), \qquad F_s = G_4 \in \R^{C_s\times 72\times 72},
+\end{equation}
+where $\oplus$ is the injection operator (add, default). $C_s$ is the spatial width
+(default $128$).
+
+\begin{plainbox}{Why this branch is the point}
+A storm core $\sim3.5$ px wide at $144$ is $\sim1.75$ px at $72$ -- still resolved. At the
+backbone's deep stages ($18,9$) it is well under a pixel -- gone. $F_s$ is the copy of the
+signal that was never averaged away, continuously informed by the backbone's wider view.
+\end{plainbox}
+
+%=====================================================================
+\section{Module 2d: the backbone decoder (\texorpdfstring{$F_b$}{Fb})}
+\label{sec:decoder}
+
+The four backbone stages are unified to a common width $C_d$ (default $256$), each upsampled
+to $72$ by bilinear interpolation, concatenated, and mixed:
+\begin{equation}
+F_b=\Linear(4C_d\!\to\!C_d)\Big(\Concat_i\ \Up_{(72,72)}\big(\Linear(F_i)\big)\Big)
+   \in \R^{C_d\times 72\times 72}.
+\label{eq:fb}
+\end{equation}
+Bilinear upsampling reads each output location back to input coordinates and takes the
+weighted average of the four surrounding pixels:
+\begin{equation}
+\Up(F)(c,i,j)=\!\!\sum_{(a,b)\in\{0,1\}^2}\!\! w_{ab}\,F(c,u_0{+}a,v_0{+}b),
+\quad \textstyle\sum w_{ab}=1,\ w_{ab}\ge 0,
+\label{eq:bilinear}
+\end{equation}
+with $u_0=\lfloor u\rfloor$, $v_0=\lfloor v\rfloor$ and weights from the fractional parts of
+$(u,v)$. It is differentiable, so gradients flow through it.
+
+\begin{warnbox}{Always upsample by explicit size, never scale factor}
+Use \texttt{size=(72,72)} (or \texttt{(144,144)} later), never \texttt{scale\_factor}. The
+stages are $72/36/18/9$; a scale-factor argument can miss the exact target by a pixel and
+misalign the levels.
+\end{warnbox}
+
+\paragraph{$F_b$ vs $F_s$ -- both $72\times72$, different content.}
+$F_b$ (global context, all four scales merged) is semantically rich but spatially smooth.
+$F_s$ (never averaged below $72$, fed by the backbone) is sharp and high-frequency. $F_b$
+knows \emph{what kind of storm}; $F_s$ knows \emph{exactly where its core is}.
+
+%=====================================================================
+\section{Module 2e: Adaptive Feature Fusion}
+\label{sec:fusion}
+
+Fusion runs at $72\times72$ in three steps.
+
+\subsection{Channel re-weighting (squeeze--excite)}
+Concatenate, then let the network decide which channels matter for this input:
+\begin{align}
+z_c &= \tfrac{1}{HW}\textstyle\sum_{i,j}\Concat(F_b,F_s)(c,i,j), &
+\mathbf s &= \sigmoid\!\big(W_2\,\ReLU(W_1\mathbf z)\big),\\
+\tilde F &= \mathbf s \odot \Concat(F_b,F_s), &
+Z &= \Conv_{3\times3}(\tilde F) \in \R^{C_d\times72\times72}.
+\end{align}
+
+\subsection{Similarity Resample}
+\label{sec:resample}
+Direct fusion smears boundaries, because the two branches place the ``same'' object slightly
+differently. This block lets each pixel \emph{fetch} its feature from a shifted location, the
+shift predicted by the network. First, cosine similarity of each pixel to its 8 neighbours:
+\begin{equation}
+S(k,p)=\big\langle \hat Z(:,p),\ \hat Z(:,p+\delta_k)\big\rangle\in[-1,1],
+\quad \hat Z=\tfrac{Z}{\lVert Z\rVert_2+\epsilon},\ S\in\R^{8\times72\times72}.
+\label{eq:cossim}
+\end{equation}
+Then predict direction and magnitude \emph{separately} (paper Eqs.~1--3):
+\begin{align}
+D &= \Conv_{3\times3}(\Concat(Z,S)) &&\in\R^{2G\times72\times72}\quad\text{(direction)}\\
+A &= \sigmoid\big(\Conv_{3\times3}(\Concat(Z,S))\big) &&\in\R^{G\times72\times72}\quad\text{(magnitude)}\\
+O &= D\cdot A &&\in\R^{2G\times72\times72}\quad\text{(offset)}
+\end{align}
+and resample by bilinear lookup at the shifted location:
+\begin{equation}
+\boxed{\ Z'(c,p)=Z\big(c,\ p+O_{g(c)}(p)\big)\big|_{\text{bilinear}}\ }\in\R^{C_d\times72\times72}.
+\label{eq:resample}
+\end{equation}
+
+\begin{plainbox}{Why direction and magnitude are separate}
+It lets the network say ``shift strongly that way'' and ``do not shift at all'' as
+independent decisions. Because $A$ passes through a sigmoid, $A\!\to\!0$ disables the shift
+regardless of $D$. Zero-initialising these convolutions makes $O\approx0$ at the start, so
+the block begins as the identity and can only learn to help. The channels split into $G$
+groups, each with its own offset ($G$ is not specified by the paper; see \S\ref{sec:config}).
+\end{plainbox}
+
+%=====================================================================
+\section{The heads (continuous scalar regression, not bins)}
+\label{sec:heads}
+
+Both heads are identical in design and output \textbf{one channel: rainfall intensity in
+mm/hr, directly}. There are no classes and no expectation layer.
+\begin{equation}
+\boxed{\ \operatorname{Head}(U)=\softplus\Big(\Conv_{1\times1}\big(\GELU(\Conv_{3\times3}(U))\big)\Big)\ }
+\ \in\R^{1\times72\times72}.
+\label{eq:head}
+\end{equation}
+The $\softplus$ guarantees $M\ge0$ and imposes \emph{no upper ceiling}, so the head can
+express $60$ mm/hr directly -- the failure of a bounded design is avoided by construction.
+
+\begin{center}
+\begin{tabular}{@{}llccl@{}}
+\toprule
+\textbf{Head} & \textbf{Input} & \textbf{Output} & \textbf{Used at eval?} & \textbf{Supervised on} \\
+\midrule
+Main      & $Z'$ (fused) & $M$   & \textbf{yes} & all valid pixels \\
+Auxiliary & $F_s$ (spatial only) & $M_s$ & \textbf{no -- discarded} & pixels with $y\ge 5$ \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+The auxiliary head exists only to force the spatial features to specialise on heavy rain
+(deep supervision). It is dropped at inference; the forward path is $p_1\cdot M$ alone.
+
+%=====================================================================
+\section{Module 1: the Placement UNet, and the composition}
+\label{sec:place}
+
+A standard UNet (the existing v23-style placement tower) reads $x$ and outputs a per-pixel
+probability of rain at full resolution:
+\begin{equation}
+p_1=\sigmoid(\text{UNet}(x))\in\R^{1\times144\times144}.
+\end{equation}
+Initialisation of this UNet (from scratch vs.\ warm-started from v23) is an open choice
+(\S\ref{sec:config}).
+
+\paragraph{Composition.} The intensity $M$ is at $72$; the placement $p_1$ is at $144$.
+Bring $M$ up to $144$, multiply, then pool to the target grid:
+\begin{equation}
+\boxed{\ \text{pred}=\Pool_{41}\Big(p_1\ \odot\ \Up_{(144,144)}(M)\Big)\ }\in\R^{1\times41\times41}.
+\label{eq:compose}
+\end{equation}
+
+\begin{warnbox}{The single most important ordering in the model}
+Multiply \emph{before} pooling. $\Pool(p_1\cdot M)\neq \Pool(p_1)\cdot\Pool(M)$. The rain in
+a $41$-cell is the average of $P(\text{wet})\times\text{intensity}$ over its fine cells --
+the boxed form. Pooling each separately and then multiplying is a silent, serious bug.
+\end{warnbox}
+
+Because $M=\softplus(\cdot)$ is a direct intensity (no $\exp$ of a log), the composition
+never overflows -- the numerical blow-up that killed an earlier model cannot occur here.
+
+%=====================================================================
+\section{Losses (two only)}
+\label{sec:loss}
+
+All labels live at $41\times41$, so every loss is computed there. Let $y$ be truth, $m$ the
+validity mask, and $\log1p(x)=\log(1+x)$.
+
+\subsection{Loss 1 -- placement (weighted BCE)}
+Target is the wet mask $t=\mathbf 1[y>0.1]$; prediction is the pooled probability
+$\bar p_1=\Pool_{41}(p_1)$:
+\begin{equation}
+\mathcal L_{\text{place}}
+= -\frac{1}{\sum m}\sum_{\text{px}} m\Big(w_{+}\,t\,\log\bar p_1+w_{-}\,(1-t)\log(1-\bar p_1)\Big),
+\label{eq:lplace}
+\end{equation}
+with positive weight $w_{+}>w_{-}$ because wet pixels are the minority. This is the module we
+concentrate on.
+
+\subsection{Loss 2 -- intensity (log-RMSE), main + auxiliary}
+The log-space squared error over a set of pixels $\mathcal P$:
+\begin{equation}
+\mathcal R(\hat y,y;\mathcal P)=\frac{1}{\sum_{\mathcal P} m}\sum_{\mathcal P} m\,\big(\log1p(\hat y)-\log1p(y)\big)^2 .
+\label{eq:logrmse}
+\end{equation}
+Main term over all valid pixels, on the actual prediction:
+\begin{equation}
+\mathcal L_{\text{main}}=\mathcal R\big(\text{pred},\,y;\ \text{all valid}\big).
+\end{equation}
+Auxiliary term over heavy pixels only, on the spatial head (pooled the same way,
+$\bar M_s=\Pool_{41}(\Up_{144}(M_s))$):
+\begin{equation}
+\mathcal L_{\text{spatial}}=\mathcal R\big(\bar M_s,\,y;\ y\ge5\big).
+\end{equation}
+Combined with the paper's branch blend:
+\begin{equation}
+\mathcal L_{\text{int}}=(1-\alpha)\,\mathcal L_{\text{main}}+\alpha\,\mathcal L_{\text{spatial}},
+\qquad \alpha\approx0.4 .
+\end{equation}
+
+\subsection{Total}
+\begin{equation}
+\boxed{\ \mathcal L=w_{\text{place}}\,\mathcal L_{\text{place}}+w_{\text{int}}\,\mathcal L_{\text{int}}\ }
+\end{equation}
+
+Two loss \emph{families}: BCE on placement, log-RMSE on intensity (appearing twice -- full on
+the final output, heavy-masked on the auxiliary head). The loss space (log vs.\ linear) is a
+configuration flag; \textbf{log} is the selected default.
+
+\begin{warnbox}{Note kept on record}
+Log-space training was measured to under-predict the tail in a previous run (the log
+objective improved while the linear metric worsened). It is used here by explicit choice; the
+linear flag exists so the two can be compared on cross-validation.
+\end{warnbox}
+
+%=====================================================================
+\section{End-to-end tensor and loss trace}
+\label{sec:trace}
+
+Batch $B$; input \shape{B,31,144,144}. Backbone channels $32/64/160/256$; $C_d{=}256$,
+$C_s{=}128$; output channels of both heads $=1$.
+
+\begin{center}
+\begin{tabular}{@{}rll@{}}
+\toprule
+\textbf{\#} & \textbf{Operation} & \textbf{Output tensor} \\
+\midrule
+0  & input & \shape{B,31,144,144} \\
+\midrule
+\multicolumn{3}{@{}l@{}}{\emph{Module 1 -- placement}} \\
+1  & UNet $\to \sigmoid$ & $p_1$ \shape{B,1,144,144} \\
+\midrule
+\multicolumn{3}{@{}l@{}}{\emph{Module 2 -- backbone encoder}} \\
+2  & OPE $k7,s2,p3$ + 2 blocks & $F_1$ \shape{B,32,72,72} \\
+3  & OPE $k3,s2,p1$ + 2 blocks & $F_2$ \shape{B,64,36,36} \\
+4  & OPE $k3,s2,p1$ + 2 blocks & $F_3$ \shape{B,160,18,18} \\
+5  & OPE $k3,s2,p1$ + 2 blocks & $F_4$ \shape{B,256,9,9} \\
+\midrule
+\multicolumn{3}{@{}l@{}}{\emph{Cross-wiring + spatial branch}} \\
+6  & Conv tap on $F_1$ & \shape{B,C_s,72,72} \\
+7  & central UpBlock: $F_2,F_3,F_4 \to 72$ & $3\times$\shape{B,C_s,72,72} \\
+8  & 4 spatial blocks (inject $F_i$, no downsample) & $F_s$ \shape{B,128,72,72} \\
+9  & \emph{aux head} on $F_s$ (training only) & $M_s$ \shape{B,1,72,72} \\
+\midrule
+\multicolumn{3}{@{}l@{}}{\emph{Backbone decoder}} \\
+10 & unify$\to C_d$, upsample all to 72, concat, MLP & $F_b$ \shape{B,256,72,72} \\
+\midrule
+\multicolumn{3}{@{}l@{}}{\emph{Fusion}} \\
+11 & $\Concat(F_b,F_s)$ & \shape{B,384,72,72} \\
+12 & channel attention (squeeze--excite) & \shape{B,384,72,72} \\
+13 & $\Conv_{3\times3}\Rightarrow Z$ & \shape{B,256,72,72} \\
+14 & cosine similarity $\Rightarrow S$ & \shape{B,8,72,72} \\
+15 & $D,A,O$ (Eqs.~15--17) & $O$ \shape{B,2G,72,72} \\
+16 & bilinear resample $\Rightarrow Z'$ & \shape{B,256,72,72} \\
+\midrule
+\multicolumn{3}{@{}l@{}}{\emph{Main head + compose}} \\
+17 & main head on $Z'$ ($3{\times}3,\GELU,1{\times}1,\softplus$) & $M$ \shape{B,1,72,72} \\
+18 & upsample \texttt{size=(144,144)} & $M_{144}$ \shape{B,1,144,144} \\
+19 & $p_1 \odot M_{144}$ & \shape{B,1,144,144} \\
+20 & $\Pool_{41}$ & \textbf{pred} \shape{B,1,41,41} \\
+\midrule
+\multicolumn{3}{@{}l@{}}{\emph{Losses (at 41)}} \\
+L1 & weighted BCE$\big(\Pool_{41}(p_1),\,\mathbf 1[y{>}0.1]\big)$ & $\mathcal L_{\text{place}}$ \\
+L2 & log-RMSE$\big(\text{pred},\,y\big)$ over all valid & $\mathcal L_{\text{main}}$ \\
+L3 & log-RMSE$\big(\Pool_{41}(\Up_{144}(M_s)),\,y\big)$ over $y{\ge}5$ & $\mathcal L_{\text{spatial}}$ \\
+   & $\mathcal L=w_p\mathcal L_{\text{place}}+w_i[(1{-}\alpha)\mathcal L_{\text{main}}+\alpha\mathcal L_{\text{spatial}}]$ & \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+%=====================================================================
+\section{Configuration}
+\label{sec:config}
+
+\begin{center}
+\begin{tabular}{@{}lll@{}}
+\toprule
+\textbf{Name} & \textbf{Default} & \textbf{Meaning / status} \\
+\midrule
+input size            & $144$ & fixed by the pipeline \\
+target size           & $41$  & fixed by the competition \\
+backbone res.         & $72/36/18/9$ & stride-2 embedding; our choice \\
+backbone channels     & $32/64/160/256$ & SegFormer-b0 \\
+attn reduction $r$    & $16/8/4/2$ & raised for the higher resolution \\
+blocks per stage      & $2$ & SegFormer-b0 \\
+spatial res.          & $72$ (fixed) & our choice ($H/2$) \\
+spatial blocks $n_s$  & $4$ & one per backbone stage injected \\
+spatial width $C_s$   & $128$ & \emph{our choice; tunable} \\
+decoder width $C_d$   & $256$ & SegFormer-b0 decoder \\
+offset groups $G$     & $8$ & \emph{not specified by paper; tunable} \\
+injection $\oplus$    & add & concat is the alternative \\
+head                  & $3{\times}3,\GELU,1{\times}1,\softplus$ & continuous scalar \\
+loss space            & \textbf{log} & flag; linear available \\
+$\alpha$ (branch blend)& $0.4$ & paper value \\
+$w_{\text{place}},w_{\text{int}}$ & $1,1$ & start equal, tune after run 1 \\
+BCE pos weight $w_+$  & from batch base-rate & rare-wet emphasis \\
+placement UNet init   & \emph{open} & scratch vs.\ warm-start from v23 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+%=====================================================================
+\section{What is settled vs.\ still open}
+
+\begin{okbox}{Settled (locked for the first build)}
+\begin{itemize}[leftmargin=1.3em,nosep]
+\item Two modules: placement UNet ($p_1$) $\times$ intensity DPSformer ($M$).
+\item Backbone $72/36/18/9$; spatial branch fixed $72$, fed from the backbone at every scale.
+\item Continuous scalar heads with $\softplus$; auxiliary head discarded at inference.
+\item Compose $p_1\cdot M$ at $144$, then pool to $41$.
+\item Two losses: weighted BCE (placement) + log-RMSE (intensity, main + heavy-masked aux).
+\end{itemize}
+\end{okbox}
+
+\begin{warnbox}{Open knobs to decide (do not block the first build)}
+\begin{itemize}[leftmargin=1.3em,nosep]
+\item Placement UNet: train from scratch or warm-start from v23.
+\item Spatial injection operator: add vs.\ concatenate; offset groups $G$; spatial width $C_s$.
+\item Whether each backbone stage feeds its own spatial block or one aggregate injection.
+\item Loss weights $w_{\text{place}},w_{\text{int}}$ and blend $\alpha$ -- tune after run 1.
+\item Whether to add a 5th backbone stage ($9\to5$) if global context proves insufficient.
+\end{itemize}
+\end{warnbox}
+
+\end{document}

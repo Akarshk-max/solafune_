@@ -1,0 +1,105 @@
+\documentclass[main.tex]{subfiles}
+\begin{document}
+
+\chapter{WADEPre: Wavelet Coarse-to-Fine Decomposition}\label{ch:wadepre}
+
+\noindent\textbf{Paper:} \emph{WADEPre: A Wavelet-based Decomposition Model for Extreme Precipitation Nowcasting with Multi-Scale Learning}, arXiv:2602.02096 (2026). \url{https://arxiv.org/abs/2602.02096}
+
+\section{Problem and motivation}
+Three bottlenecks: (C1) regression-to-the-mean --- MSE gradients dominated by background,
+blurring extreme cores; (C2) Fourier methods lack spatial locality, producing ghosting at
+sharp convective boundaries; (C3) modelling frequency bands independently breaks physical
+consistency. Answer: split by \emph{wavelet band} (not intensity), give each band its own
+network, and re-harmonize with a physics-aware refiner.
+
+\section{Input data}
+SEVIR (US radar, 384\,km, 5-min) and Shanghai radar (501\,km, 6-min); both resized to
+$128\times128$, single channel, $T_{\text{in}}{=}6\to T_{\text{out}}{=}6$ frames.
+
+\section{Architecture}
+\subsection{Wavelet split}
+2-D DWT recursively:
+\begin{equation}
+\boldsymbol A^{l}=(L\otimes L)\boldsymbol A^{l-1}\!\downarrow\!2,\quad
+\boldsymbol D^{l}_{h}=(L\otimes H)\boldsymbol A^{l-1}\!\downarrow\!2,\quad
+\boldsymbol D^{l}_{v}=(H\otimes L)\boldsymbol A^{l-1}\!\downarrow\!2,\quad
+\boldsymbol D^{l}_{d}=(H\otimes H)\boldsymbol A^{l-1}\!\downarrow\!2,
+\end{equation}
+$\boldsymbol A$ = storm skeleton (low freq.), $\boldsymbol D$ = texture/boundaries (high freq.).
+
+\subsection{A-Net (deterministic advection expert)}
+Encode $\boldsymbol Z_{\text{enc}}=\mathrm{Conv2d}(\boldsymbol A_{\text{seq}})$, temporal
+injection $\boldsymbol Z_{\text{inj}}=\mathrm{Conv3d}(\boldsymbol A_{\text{seq}})$, fuse
+$1{\times}1$; then stacked blocks
+\begin{equation}
+\boldsymbol Z_k=\mathrm{DilatedResNet}(\boldsymbol Z_{k-1},d_k),\ d_k=2^{k};\qquad
+\boldsymbol Z_{k+1}=\mathrm{MLP}(\boldsymbol Z_k)+\boldsymbol Z_k .
+\end{equation}
+Reconstruction repeats the \emph{last observed} detail coefficients:
+$\boldsymbol Y_A=\mathrm{IDWT}(\boldsymbol A_{\text{pred}},\mathrm{Repeat}(\boldsymbol D_{\text{last}},T))$.
+
+\subsection{D-Net (stochastic convection expert)}
+Shared temporal MLP over detail coefficients, a bidirectional FPN across wavelet levels
+(bottom-up texture, top-down structure), and Iterative Detail Refinement:
+\begin{equation}
+\boldsymbol V^{l}_{\text{IDR}}=\boldsymbol V^{l}_{\text{FPN}}+\mathrm{IDR}(\boldsymbol V^{l}_{\text{FPN}}),
+\qquad
+\boldsymbol Y_D=\mathrm{IDWT}(\mathrm{Repeat}(\boldsymbol A_{\text{last}},T),\boldsymbol D_{\text{pred}}).
+\end{equation}
+
+\subsection{Refiner (harmonizer)}
+Kinematic coupling $f_{KC}(\boldsymbol Y_A,\boldsymbol Y_D)$ anchors convective cores to the
+advection skeleton; drift correction $f_{DC}(\boldsymbol Y_{AD}-\boldsymbol X_{\text{last}})$
+is a soft inertial constraint. Final:
+\begin{equation}
+\boldsymbol Y_{\text{pred}}=\boldsymbol Y_{AD}
++\mathrm{Conv2D}\big([\,f_{KC}(\boldsymbol Y_A,\boldsymbol Y_D),\ f_{DC}(\boldsymbol Y_{AD}-\boldsymbol X_{\text{last}})\,]\big).
+\end{equation}
+\begin{plainwords}
+One expert moves the big blobs (where the storm goes), one paints the sharp edges and
+cells (what it looks like up close), and a referee stitches them so the edges sit on the
+blobs and nothing teleports relative to the last observation.
+\end{plainwords}
+
+\begin{figure}[h]\centering
+\begin{tikzpicture}[node distance=4mm and 7mm]
+\node[data] (in) {radar frames};
+\node[block, right=of in] (dwt) {2-D DWT};
+\node[expert, above right=3mm and 8mm of dwt] (a) {A-Net\\(low freq.,\\advection)};
+\node[expert, below right=3mm and 8mm of dwt] (d) {D-Net\\(high freq.,\\convection)};
+\node[block, right=32mm of dwt] (ref) {Refiner\\$f_{KC}+f_{DC}$};
+\node[data, right=of ref] (out) {$\boldsymbol Y_{\text{pred}}$};
+\draw[arr] (in)--(dwt); \draw[arr] (dwt)--(a); \draw[arr] (dwt)--(d);
+\draw[arr] (a)--(ref); \draw[arr] (d)--(ref); \draw[arr] (ref)--(out);
+\node[loss, below=6mm of ref] (l) {$\mathcal L_{\text{pred}}+w(t)\mathcal L_A+\lambda_D\mathcal L_D+\lambda_M\mathcal L_{\text{Mixed}}$};
+\draw[arr,dashed] (out)--(l);
+\end{tikzpicture}
+\caption{WADEPre: task division by frequency band, curriculum from coarse to fine.}
+\end{figure}
+
+\section{Loss and curriculum}
+\begin{align}
+\mathcal L_{\text{total}}&=\mathcal L_{\text{pred}}+w(t)\,\mathcal L_A+\lambda_D\mathcal L_D+\lambda_{\text{Mixed}}\mathcal L_{\text{Mixed}},\\
+\mathcal L_A&=1-\mathrm{ZNCC}(\boldsymbol A_{\text{pred}},\boldsymbol A_{\text{target}}),\qquad
+w(t)=\max(1-t/T_{\text{decay}},\lambda_{\min}),\\
+\mathcal L_D&=\sum_{l}2^{-l}\,\mathrm{MSE}(\boldsymbol D^l_{\text{pred}},\boldsymbol D^l_{\text{target}}),\qquad
+\mathcal L_{\text{Mixed}}=\mathrm{MSE}\Big(\tfrac{\boldsymbol Y_A+\boldsymbol Y_D+\boldsymbol Y_{AD}}{3},\boldsymbol Y_{\text{target}}\Big).
+\end{align}
+The annealed $w(t)$ is a coarse-to-fine curriculum: learn structure first, texture later.
+
+\section{Metrics and results}
+CSI at 6 SEVIR thresholds (16..219) and 4 Shanghai thresholds (20..40\,dBZ), CSI-M, HSS,
+SSIM, RMSE. SEVIR: CSI-219 0.1159 vs.\ AlphaPre 0.0823 ($+41\%$); best CSI-M/HSS/SSIM,
+slightly worse RMSE (double penalty of sharp forecasts). Ablations: removing A-Net
+collapses CSI-M $0.416\to0.191$; removing the curriculum $w(t)$ is the largest loss-side
+drop ($-7.8\%$ CSI-M); removing the Refiner causes spectral ringing.
+
+\begin{lesson}
+Even when experts split by \emph{frequency} rather than intensity, the pattern repeats:
+each expert has its own loss, a curriculum orders easy$\to$hard, and a small fusion module
+must repair inter-expert consistency. For a binned-expert design the analog of their
+Refiner is a final blending layer that prevents seams at bin boundaries --- expect to need
+one, and expect the ablation to show it matters.
+\end{lesson}
+
+\end{document}

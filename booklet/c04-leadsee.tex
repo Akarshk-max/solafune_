@@ -1,0 +1,221 @@
+\chapter{Leadsee-Precip --- Split by Loss Weight Only}\label{ch:leadsee}
+
+\begin{center}\small
+\emph{Leadsee-Precip: A Deep Learning Diagnostic Model for Precipitation},
+arXiv:2411.12640. \url{https://arxiv.org/pdf/2411.12640}
+\end{center}
+
+\noindent This chapter is the \textbf{control experiment} for the whole booklet: one ordinary
+network, no experts, no branches, no routing --- with all the long-tail intelligence placed in
+the loss weights. If a complicated architecture cannot beat this, the complexity is not
+earning its keep.
+
+\section{The problem in one page}
+Modern AI weather models (GraphCast, Pangu-Weather, FourCastNet) have overtaken traditional
+physics simulation for most variables --- temperature, pressure, wind. Precipitation is the
+conspicuous exception, and heavy precipitation is the worst case.
+
+Two reasons are identified. First, the long tail: trained with plain MSE, models rarely
+encounter extremes and so under-forecast them. Second, a data problem --- ERA5's own
+precipitation field is biased, so training a model to reproduce it inherits those biases.
+
+Leadsee-Precip's response: train against \emph{satellite-observed} rainfall instead of
+reanalysis, and replace MSE with a weighting derived from information theory.
+
+\begin{jargon}
+\textbf{Diagnostic model} --- one that infers a quantity from the current atmospheric state
+rather than forecasting it forward in time. Leadsee-Precip takes wind, temperature and
+humidity fields and asks "given this atmosphere, how much rain is falling?" This is
+conceptually close to our task: we infer rainfall from what the satellite currently sees,
+rather than predicting the future.
+\end{jargon}
+
+\section{The data journey}
+\begin{center}\small
+\begin{tabular}{@{}ll@{}}
+\toprule
+Input & 69 channels: geopotential $Z$, humidity $Q$, temperature $T$, winds $U$, $V$ \\
+& at 13 pressure levels (1000 down to 50\,hPa) \\
+& plus surface: $U_{10}$, $V_{10}$, $T_{2m}$, mean sea level pressure \\
+Grid & $0.25^\circ$ global, $721\times1440$, 60$^\circ$S--60$^\circ$N \\
+Target & \textbf{NOAA CMORPH} satellite rainfall, 6-hour accumulations \\
+Regional & CROA 5\,km analysis over China; validated against $\sim$10{,}470 gauges \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\begin{plainwords}
+Why 13 pressure levels? Because rain is produced by the vertical structure of the atmosphere,
+not by conditions at any single altitude. Moisture near the surface plus cold air aloft plus
+converging winds equals convection. The model needs the whole column, which is why the
+architecture uses 3-D convolutions to read across altitude.
+\end{plainwords}
+
+\section{The architecture}
+Deliberately unremarkable, which is the point.
+
+\begin{figure}[h]\centering
+\begin{tikzpicture}[node distance=5mm and 8mm]
+\node[data] (in) {69 channels\\13 levels + surface};
+\node[block, right=of in] (fe) {Conv3D (upper air)\\Conv2D (surface)\\+ static layer};
+\node[block, right=of fe] (mid) {encoder $\to$\\16 MogaNet blocks\\$\to$ decoder};
+\node[block, right=of mid] (up) {upsample\\(PixelShuffle for 5\,km)};
+\node[data, right=of up] (out) {6-h rainfall};
+\draw[arr] (in)--(fe); \draw[arr] (fe)--(mid); \draw[arr] (mid)--(up); \draw[arr] (up)--(out);
+\draw[arr, dashed, bend right=30] (fe) to node[note,below]{skip} (up);
+\node[loss, below=10mm of mid] (l) {\textbf{Information-Balance weighted MSE}\\92 bins, $W_i\propto[-\log P(y_i)]^{2}$};
+\draw[arr,dashed] (out)|-(l);
+\end{tikzpicture}
+\caption{Leadsee-Precip. A conventional encoder--decoder; all the long-tail handling lives in
+the loss box at the bottom.}
+\end{figure}
+
+\begin{align}
+x_{\text{ua}},\,x_{\text{sa}} &= \mathrm{Conv3D}(X_{\text{ua}}),\ \mathrm{Conv2D}(X_{\text{sa}})\\
+h &= \mathrm{MogaNet}\big([x_{\text{ua}},\,x_{\text{sa}},\,s]\big)\\
+P &= \mathrm{Upsample}(h) + \text{shortcut}
+\end{align}
+
+\begin{symbols}
+\begin{tabular}{@{}ll@{}}
+$X_{\text{ua}}$ & upper-air variables (5 variables $\times$ 13 levels) \\
+$X_{\text{sa}}$ & surface variables \\
+$\mathrm{Conv3D}$ & convolution over height, width \emph{and altitude} \\
+$s$ & a small learnable "static" layer (3 channels) encoding fixed geography \\
+$\mathrm{MogaNet}$ & a modern convolutional backbone, chosen over a Transformer \\
+$[\cdot,\cdot,\cdot]$ & concatenation along channels \\
+\end{tabular}
+\end{symbols}
+
+\begin{plainwords}
+Conv3D over altitude is the one genuinely thoughtful architectural choice: it lets a single
+kernel notice "warm and moist at 850\,hPa \emph{with} cold air at 500\,hPa," a vertical
+pattern that 2-D convolutions applied per level would have to reconstruct awkwardly. Beyond
+that, this is a standard encoder--decoder with a skip connection.
+\end{plainwords}
+
+\section{The Information-Balance loss --- the whole point}
+Rainfall values are sorted into 92 bins of adaptive width (narrow near zero where values
+cluster, wide at the extremes). Each bin's weight is:
+
+\begin{equation}
+W_i=\frac{\big[-\log P(y_i)\big]^{\tau}}{\sum_j\big[-\log P(y_j)\big]^{\tau}},
+\qquad \tau=2
+\end{equation}
+and the loss is
+\begin{equation}
+\mathcal L=\sum_i W_i\,(y_i-\hat y_i)^2
+\end{equation}
+
+\begin{symbols}
+\begin{tabular}{@{}ll@{}}
+$P(y_i)$ & probability of bin $i$ --- what fraction of training pixels fall in it \\
+$-\log P(y_i)$ & the \emph{self-information} or "surprise" of that bin \\
+$\tau$ & temperature exponent, sharpening the contrast; set to 2 by ablation \\
+denominator & normalises so all weights sum to 1 \\
+$W_i$ & final weight applied to squared error in bin $i$ \\
+\end{tabular}
+\end{symbols}
+
+\begin{plainwords}
+This is Claude Shannon's information theory applied to rain. In information theory, the
+surprise of an event is $-\log$ of its probability: a certain event ($P=1$) carries zero
+information, while a one-in-a-million event carries a great deal. Leadsee-Precip's argument
+is that a model should learn in proportion to how much information an example carries, and a
+100\,mm downpour carries vastly more information than another dry pixel.
+
+The exponent $\tau$ then sharpens the effect. $\tau=1$ would weight purely by surprise;
+$\tau=2$ squares it, widening the gap between common and rare. Two was found best by
+experiment --- higher values over-weight the tail and start damaging light rain.
+\end{plainwords}
+
+\begin{worked}
+Suppose dry pixels are 80\% of the data and a rainstorm bin is 0.006\%.
+
+Dry: $P = 0.80$, so $-\log(0.80) = 0.223$, and $(0.223)^2 = 0.0497$.
+
+Rainstorm: $P = 0.00006$, so $-\log(0.00006) = 9.72$, and $(9.72)^2 = 94.5$.
+
+Ratio before normalising: $94.5 / 0.0497 \approx 1900$. A single rainstorm pixel counts
+roughly nineteen hundred times as much as a dry one.
+
+Compare with Oya's LDS, which weights by $1/\text{density}$. Here the weight grows like
+$(\log(1/P))^2$ rather than $1/P$ --- much gentler. Weighting by $1/P$ directly would give a
+ratio of $0.80/0.00006 \approx 13{,}000$. The logarithm tames the extremity, which matters:
+weights in the thousands make training unstable.
+\end{worked}
+
+\begin{keyidea}
+Both Oya and Leadsee-Precip weight rare rainfall more, but through different functions ---
+$1/\rho(y)$ versus $(-\log P(y))^{\tau}$. The logarithmic form is more conservative. If we
+implement weighted loss, this is a real hyperparameter choice, and per our own working rule
+it should be settled by measuring our GPM label distribution rather than by picking a formula
+on faith.
+\end{keyidea}
+
+\section{Results}
+Global, against CMORPH:
+
+\begin{center}\small
+\begin{tabular}{@{}lrr@{}}
+\toprule
+Threshold (mm/6h) & TS $\uparrow$ & FSS $\uparrow$ \\
+\midrule
+0.1 & 0.527 & 0.820 \\
+1 & 0.528 & 0.850 \\
+5 & 0.437 & 0.809 \\
+10 & 0.351 & 0.750 \\
+\textbf{25} & \textbf{0.185} & \textbf{0.570} \\
+50 & 0.058 & 0.255 \\
+100 & 0.003 & 0.013 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\begin{plainwords}
+Read the shape of that table, not just the numbers. Skill decays steadily with threshold and
+collapses at 100\,mm/6h (TS 0.003 --- essentially nothing). This is the honest state of the
+art: even a well-built model with a good long-tail loss barely touches the most extreme
+category. Anyone claiming easy wins at the far tail is not measuring properly.
+
+FSS stays much higher than TS throughout --- 0.570 versus 0.185 at 25\,mm. The model is
+putting roughly the right amount of rain in roughly the right neighbourhood while missing
+exact pixels. For flood warning, that is often good enough, which is why reporting both
+matters.
+\end{plainwords}
+
+Two further findings:
+
+\textbf{Coupling degrades it.} Fed forecast circulation fields from FuXi instead of analysed
+ones, performance dropped --- errors in the input fields propagate into rainfall. Our analogue:
+if our experts consume our base model's output, our base model's errors become their input
+errors.
+
+\textbf{Fine-tuning helps.} LoRA fine-tuning on 5\,km China data lifted TS by 0.03--0.04 at
+every threshold.
+
+\textbf{A caution the paper reports honestly:} the model \emph{overestimates} light rain
+below 1\,mm/6h.
+
+\begin{keyidea}
+That last point is the price of tail weighting. Push the model to care about extremes and it
+becomes trigger-happy about light rain. There is a genuine trade-off between tail skill and
+head calibration, and it must be measured, not assumed away.
+\end{keyidea}
+
+\begin{lesson}
+Two things to do with this chapter.
+
+\textbf{1. Run this as our baseline before building anything.} Compute $P(y)$ from our GPM
+training labels across bins, set $W_i \propto [-\log P(y_i)]^{\tau}$, tune $\tau$ on
+validation. It is a small change to our existing training code and requires no architectural
+work. Together with Oya's LDS these two form the control condition. Any expert architecture
+must beat them --- and specifically must beat them \emph{on transfer}, not just on internal
+validation, because a loss change carries essentially no transfer risk while a learned router
+carries a great deal.
+
+\textbf{2. Watch the light-rain bins.} Their drizzle overestimation is a warning. When we
+evaluate any tail-focused change, check the head too. A model that gains at 25\,mm and
+quietly floods the map with false 1\,mm rain has not improved --- and CSI at high thresholds
+alone will not reveal it.
+\end{lesson}

@@ -1,0 +1,76 @@
+\documentclass[main.tex]{subfiles}
+\begin{document}
+
+\chapter{ReFine: Reweighting + Fine-Tuning for Extremes}\label{ch:refine}
+
+\noindent\textbf{Paper:} \emph{ReFine: Boosting Time Series Prediction of Extreme Events by Reweighting and Fine-tuning}, arXiv:2409.14232. \url{https://arxiv.org/abs/2409.14232}
+
+\section{Problem and motivation}
+Extreme events are rare in training but are the whole evaluation target --- an
+out-of-distribution / long-tail mismatch. ReFine is a \emph{model-agnostic training recipe}
+(not an architecture): first reweight to emphasize extremes, then fine-tune on extremes only.
+
+\section{Data and task}
+Four datasets ($\approx$1:19 extreme:normal): Beijing PM2.5, Jena climate, Spain
+electricity, Florida water. Lookback $\alpha=72$\,h, horizon $\beta\in\{12,24\}$; extremes =
+above the 95th percentile $\xi$. 70/15/15 split; validation/test contain only extremes.
+
+\section{Method}
+\subsection{Reweighting} Weighted objective
+$\theta^*=\arg\min_\theta \frac1N\sum_i w_i\ell_i(\theta)$, with three weight schemes:
+\emph{IPF} (inverse bin frequency $w_j=1/n_j$, 20 bins); \emph{EVT} (fit a Generalized
+Pareto tail, weight $w_i=1/(1-F(y_i))$ above threshold $\mu$, constant $c$ below); and
+\emph{meta-learning} bilevel optimization:
+\begin{align}
+\hat\theta_{t+1}&=\theta_t-\phi\nabla\Big(\tfrac1n\sum_i w_{i,t}\ell_i(\theta_t)\Big),\\
+\hat w_{i,t+1}&=w_{i,t}-\eta\nabla\Big(\tfrac1m\sum_j \ell^e_j(\hat\theta_{t+1}(w_t))\Big),\quad
+\tilde w=\max(\hat w,0),\\
+w_{i,t+1}&=\frac{\tilde w_{i,t+1}}{\sum_j\tilde w_{j,t+1}+\delta(\cdot)},\qquad
+\theta_{t+1}=\theta_t-\phi\nabla\Big(\tfrac1n\sum_i w_{i,t+1}\ell_i(\theta_t)\Big).
+\end{align}
+The meta-loss is the loss on an \emph{extreme-only} evaluation batch; a convergence lemma
+guarantees monotone descent for $\phi\le 2n/(L\sigma^2)$.
+\begin{plainwords}
+Instead of guessing how much to up-weight rare samples, ReFine \emph{learns} the weights by
+asking: ``which weighting, if I took one training step with it, would most improve accuracy
+on a held-out batch of pure extremes?'' The weights are tuned to serve the tail directly.
+\end{plainwords}
+
+\subsection{Fine-tuning} Train reweighted model on all data, freeze early layers, retrain
+later layers on extremes only with $L_2$ ($\lambda_2=10^{-6}$):
+\begin{equation}
+\mathcal L_{\text{finetune}}=\tfrac1P\sum_i \ell(\hat y_i^{\text{ext}},y_i^{\text{ext}})+\lambda_2\lVert\theta_{\text{unfrozen}}\rVert_2^2 .
+\end{equation}
+
+\begin{figure}[h]\centering
+\begin{tikzpicture}[node distance=5mm and 10mm]
+\node[data] (all) {all data\\(normal+extreme)};
+\node[gate, right=of all] (rw) {learn weights\\$w_i$ (meta)};
+\node[block, right=of rw] (m1) {train model\\weighted loss};
+\node[block, right=of m1] (ft) {freeze early,\\fine-tune late\\on extremes};
+\node[data, right=of ft] (out) {extreme-robust\\predictor};
+\draw[arr] (all)--(rw); \draw[arr] (rw)--(m1); \draw[arr] (m1)--(ft); \draw[arr] (ft)--(out);
+\node[data, above=5mm of rw] (ext) {extreme-only\\eval batch};
+\draw[arr] (ext)--(rw);
+\end{tikzpicture}
+\caption{ReFine: task division across \emph{training phases} rather than architecture.}
+\end{figure}
+
+\section{Results and ablations}
+Meta-learning beats IPF/EVT and all sequence baselines by 4--20\% RMSE on extremes
+(e.g.\ electricity load MAE $-18.6\%$). Fine-tuning adds 1--8\% for the heuristic weightings
+but little on top of meta-learning (already near-optimal). Data-composition ablation: training
+on \emph{both} normal+extreme beats either alone --- exclusive extreme training overfits
+(PM2.5 MAE 37.8 both vs.\ 47.5 extreme-only).
+
+\begin{lesson}
+Two lessons for the binned-expert plan. (1) The cheapest ``very-high expert'' may not be a
+new network at all --- it can be the base model \emph{fine-tuned} on heavy-rain tiles with
+early layers frozen; ReFine shows this recovers much of the gain at a fraction of the
+parameters and transfer risk. (2) Their ablation is a red flag for us: an expert trained
+\emph{only} on its bin overfits; per-bin experts should still see neighbouring bins (or be
+regularized toward the base model) rather than being isolated. Meta-learned weights are a
+principled alternative to hand-tuned bin weights, but add bilevel-optimization complexity.
+\end{lesson}
+
+\end{document}

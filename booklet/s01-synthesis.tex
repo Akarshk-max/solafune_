@@ -1,0 +1,164 @@
+\chapter{The Pattern Behind All Ten}\label{ch:synthesis}
+
+\section{They are all the same five-stage skeleton}
+Strip away the vocabulary and every architecture in Part II is an instance of one template.
+
+\begin{figure}[h]\centering
+\begin{tikzpicture}[node distance=4mm and 7mm]
+\node[data] (in) {\textbf{1. Input}\\multi-channel\\fields};
+\node[block, right=of in] (enc) {\textbf{2. Shared}\\\textbf{encoder}\\context features};
+\node[gate, right=of enc] (split) {\textbf{3. Split}\\intensity? band?\\stage? source?};
+\node[expert, above right=4mm and 9mm of split] (eA) {expert:\\head / light};
+\node[expert, right=9mm of split] (eB) {expert:\\mid};
+\node[expert, below right=4mm and 9mm of split] (eC) {expert:\\tail / heavy};
+\node[block, right=28mm of split] (fuse) {\textbf{4. Fuse}\\\textbf{+ repair}};
+\node[data, right=of fuse] (out) {\textbf{5. Output}\\+ tail-aware\\loss};
+\draw[arr] (in)--(enc); \draw[arr] (enc)--(split);
+\draw[arr] (split)--(eA); \draw[arr] (split)--(eB); \draw[arr] (split)--(eC);
+\draw[arr] (eA)--(fuse); \draw[arr] (eB)--(fuse); \draw[arr] (eC)--(fuse);
+\draw[arr] (fuse)--(out);
+\end{tikzpicture}
+\caption{The universal skeleton. The papers differ only in what defines the split at stage 3,
+and whether that split is learned or hard-wired.}
+\end{figure}
+
+{\footnotesize
+\begin{longtable}{@{}p{1.7cm}p{2.5cm}p{2.6cm}p{2.5cm}p{3.1cm}@{}}
+\toprule
+Paper & Input $\to$ target & Split mechanism & Loss & Headline tail result \\
+\midrule
+\endhead
+Oya & GEO VIS/NIR/IR $\to$ GPM radar & detection $\times$ conditional intensity & weighted BCE; $L_2$ with LDS & CSI 0.521 vs IMERG Final 0.414 \\
+DPSformer & TIGGE 27 ch $\to$ 6 classes & hard dual branch, full-res heavy path & Dice (heavy only) + WCE/BLV + LA & CSI@50mm 0.067 vs 0.050 \\
+PA-Net & ERA5 15 ch $\to$ 5 classes & \#experts per token from intensity & Soft Dice + equity + entropy + curriculum & rainstorm IoU $+10.8$ \\
+Leadsee & 69 ch circulation $\to$ CMORPH & none --- loss weights only, 92 bins & $W_i\propto[-\log P]^{2}$ MSE & TS 0.185 @ 25mm \\
+KG-AMoE & 19 vars, 6 groups $\to$ rate & soft router, 16 diverse MLPs & MSE + weight-diversity & MAE 0.212 vs 0.309 \\
+MP-MoE & GFS feats $\to$ gauge rain & softmax gate over NWP members & $(1{-}\lambda)$MSE $+\lambda$ MP & CSI-M 0.216 vs 0.121 \\
+WADEPre & radar $\to$ radar & wavelet frequency band & MSE + ZNCC + level-weighted & CSI-219 $+41\%$ \\
+RectiCast & radar $\to$ radar & backbone / rectifier / generator & flow matching $\times 3$ & CSI 0.327 vs 0.311 \\
+ReFine & generic series & training phase & meta-learned weights, then fine-tune & 4--20\% RMSE on extremes \\
+Spatial MoE & weather fields & geographic location & self-supervised routing & SOTA medium-range \\
+\bottomrule
+\end{longtable}
+}
+
+\section{Seven patterns that recur}
+\begin{enumerate}[leftmargin=2em]
+\item \textbf{Capacity should follow importance, not frequency.} Stated explicitly by PA-Net,
+implied by all the rest. This is the thesis of the entire field.
+
+\item \textbf{Representation beats calibration.} DPSformer's decisive experiment: every method
+that adjusted the model's \emph{output} left internal feature quality at CH $\approx 2.5$; the
+architectural fix reached 19.7. If heavy-rain features were never learned, no output
+re-weighting can invent them.
+
+\item \textbf{Thresholds come from the data.} PA-Net uses CDF percentiles; Leadsee uses 92
+adaptive bins; ReFine uses the 95th percentile and fitted Pareto tails; Oya uses kernel
+density. Nobody guesses cut-offs.
+
+\item \textbf{Correctors predict residuals, conditioned on how degraded the input is.}
+RectiCast's ablation (0.3161 vs 0.3071) proves residual targets beat absolute ones for the
+identical model.
+
+\item \textbf{Every split needs a repair module.} WADEPre's Refiner, DPSformer's offset
+fusion, PA-Net's re-normalised gate weights. Removing WADEPre's Refiner hurt more than removing
+an entire expert branch.
+
+\item \textbf{Curricula run common $\to$ rare, coarse $\to$ fine.} PA-Net ramps its intensity
+weight up from zero; WADEPre anneals its structure weight down. Removing WADEPre's schedule was
+its single most damaging loss ablation. Nobody starts training on the tail.
+
+\item \textbf{Isolated tail training backfires.} ReFine's composition ablation (extreme-only is
+worse than mixed) and Leadsee's drizzle overestimation are two faces of the same failure.
+Experts must retain contact with the full distribution.
+\end{enumerate}
+
+\section{Ranked by relevance to our problem}
+\begin{enumerate}[leftmargin=2em]
+\item \textbf{Oya} (Ch.~\ref{ch:oya}) --- same sensors, same target, same sparse-swath masked
+supervision. Its LDS ablation ($+0.057$ CSI at extremes, free, no cost elsewhere) is the single
+best effort-to-payoff ratio available to us.
+
+\item \textbf{DPSformer} (Ch.~\ref{ch:dpsformer}) --- same job (correcting a base field under a
+long tail), and it supplies both the diagnosis and the cheapest expert construction: a
+per-branch Dice loss that treats all other bins as background.
+
+\item \textbf{RectiCast} (Ch.~\ref{ch:recticast}) --- the rules for building correction experts:
+residual targets, predicted-not-true inputs, condition on degradation level.
+
+\item \textbf{ReFine} (Ch.~\ref{ch:refine}) --- the cheapest possible expert (fine-tune a frozen
+copy), plus the warning against isolating it.
+
+\item \textbf{Leadsee-Precip} (Ch.~\ref{ch:leadsee}) --- the loss-only control experiment that
+any architecture must beat.
+
+\item \textbf{PA-Net} (Ch.~\ref{ch:panet}) --- the intensity-routing idea in its fullest form;
+take the CDF-derived hard budget, leave the attention engineering.
+
+\item \textbf{MP-MoE, KG-AMoE, WADEPre, VMU-Diff, Huayu, Spatial MoE} --- pattern breadth and
+one transferable idea each; weaker direct transfer.
+\end{enumerate}
+
+\section{What this implies for the mid/high/very-high expert design}
+Your original proposal --- separate experts for mid, high, and very high rainfall, each fixing
+the base model in its own regime --- is supported by this literature. But the literature also
+narrows it considerably. Six specific design decisions follow.
+
+\subsection{Gate on predicted intensity, with hard thresholds}
+PA-Net's budget is a hard rule from the empirical CDF; only expert \emph{identity} is learned.
+Adopt the same division: hand-set, data-derived thresholds decide which expert fires. A learned
+gate is the component most likely to memorise training climate, which is our binding
+constraint. And the gating variable must be the base model's \emph{predicted} intensity,
+because that is all that exists at inference (Ch.~\ref{ch:panet}, \ref{ch:recticast}).
+
+\subsection{Each expert outputs a residual}
+Not a rainfall prediction --- a correction added to the base model's output. Ablation-backed in
+Chapter~\ref{ch:recticast}. This makes each expert's job small and well-posed.
+
+\subsection{Train each expert with a bin-restricted loss}
+DPSformer's trick: merge all non-target bins into "background" so the loss cannot see them.
+This creates a per-bin expert with no router at train time and almost no added transfer risk.
+
+\subsection{But let experts see neighbouring bins}
+ReFine's composition ablation says exclusive tail training is worse than mixed. Use overlapping
+windows, not hard partitions --- the "very high" expert should also see "high" examples.
+
+\subsection{Add a blending layer at bin boundaries, and ablate it}
+Every paper that split anything needed a repair module. Expect discontinuities where two
+experts meet, and measure whether the blender helps.
+
+\subsection{Establish the loss-only baselines first}
+Before building any of the above:
+\begin{itemize}[nosep]
+\item \textbf{LDS weighting} (Ch.~\ref{ch:oya}) --- weight each pixel by $1/\hat\rho(y)$ from a
+smoothed density of our GPM labels.
+\item \textbf{Information-balance weighting} (Ch.~\ref{ch:leadsee}) --- $W_i\propto[-\log P(y_i)]^{\tau}$.
+\item \textbf{Frozen fine-tune} (Ch.~\ref{ch:refine}) --- a copy of the base model, early layers
+frozen, fine-tuned on heavy tiles.
+\end{itemize}
+These are hours of work, carry essentially no transfer risk, and two of them are ablation-proven
+to buy most of the tail gain. If the expert architecture cannot beat them, it is not earning its
+complexity.
+
+\begin{keyidea}
+And the criterion for "beat" is \textbf{transfer}, not cross-validation. We have already been
+burned once by a model that won internally and lost on the leaderboard. Every architecture in
+this booklet was validated on data drawn from the same climate as its training set. None of
+them tested the thing that binds us. Judge every candidate by how much learned, climate-specific
+machinery it adds --- and prefer the design that adds the least while still splitting the task.
+\end{keyidea}
+
+\section{A suggested order of experiments}
+\begin{enumerate}[leftmargin=2em]
+\item Measure the GPM label distribution; derive bin thresholds from its CDF. (No modelling.)
+\item Add LDS or information-balance weighting to the existing loss. Measure heavy-threshold
+      CSI and the light-rain bins. (One change, no architecture.)
+\item Diagnose the base model's features as DPSformer did: are heavy-rain representations
+      separable at all? This decides whether steps 4--6 are necessary or merely fashionable.
+\item Fine-tune a frozen copy on heavy tiles. (Cheapest expert.)
+\item If step 3 says features are the problem: build residual per-bin experts with
+      bin-restricted losses, overlapping training windows, gated by predicted intensity.
+\item Add a boundary blender; ablate it.
+\end{enumerate}
+
+Each step is independently useful, and each earlier step reduces the risk of the later ones.

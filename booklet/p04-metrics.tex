@@ -1,0 +1,186 @@
+\chapter{How Rainfall Forecasts Are Scored}\label{ch:metrics}
+
+You cannot judge any result in Part II without this chapter. Rainfall forecasting uses
+metrics you will not meet in a general machine-learning course, for a good reason: the
+obvious metrics are actively misleading here.
+
+\section{Why accuracy is useless}
+Suppose 99.9\% of pixels are dry. A model that predicts "dry" everywhere achieves 99.9\%
+accuracy and has, in a meteorological sense, done nothing whatsoever. Accuracy is dominated
+by the majority class, so it must be discarded.
+
+\section{The contingency table}
+Fix a threshold, say 25\,mm in 6 hours. Every pixel now falls into one of four boxes:
+
+\begin{center}\small
+\begin{tabular}{@{}lcc@{}}
+\toprule
+ & \textbf{Observed $\ge$ threshold} & \textbf{Observed $<$ threshold} \\
+\midrule
+\textbf{Predicted $\ge$ threshold} & Hit ($H$, or TP) & False alarm ($F$, or FP) \\
+\textbf{Predicted $<$ threshold} & Miss ($M$, or FN) & Correct negative (TN) \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\begin{jargon}
+\textbf{TP} true positive = hit. \textbf{FP} false positive = false alarm.
+\textbf{FN} false negative = miss. \textbf{TN} true negative = correctly said dry.
+Meteorology papers use $H$, $F$, $M$; machine-learning papers use TP, FP, FN. They are the
+same four numbers.
+\end{jargon}
+
+\section{CSI, the workhorse metric}
+The Critical Success Index --- also called the Threat Score (TS) --- is the most quoted
+number in this booklet:
+
+\begin{equation}
+\mathrm{CSI} = \mathrm{TS} = \frac{H}{H + M + F} = \frac{TP}{TP+FN+FP}
+\end{equation}
+
+\begin{plainwords}
+Of all the pixels that \emph{either} you or nature called heavy rain, what fraction did you
+get right? Crucially, correct negatives (TN) do not appear in the formula at all. The
+99.9\% of the map that is dry and that you correctly called dry earns you exactly nothing.
+This is what makes CSI honest for rare events --- you cannot inflate it by being right about
+the boring parts.
+\end{plainwords}
+
+\begin{worked}
+A 6-hour forecast over a $64\times64$ grid = 4096 pixels. Truth: 40 pixels exceed 25\,mm.
+Your model flags 30 pixels, of which 18 are genuinely heavy.
+
+$H = 18$, $F = 30-18 = 12$, $M = 40-18 = 22$, $TN = 4044$.
+
+$\mathrm{CSI} = 18/(18+22+12) = 18/52 = 0.346$.
+
+Accuracy, for contrast, would be $(18+4044)/4096 = 99.2\%$ --- and the do-nothing model that
+flags nothing scores $99.0\%$ accuracy but CSI $= 0$. CSI separates them; accuracy does not.
+\end{worked}
+
+\begin{keyidea}
+CSI ranges 0 to 1, but for extreme rainfall a CSI of $0.07$ can be state of the art. When
+Chapter~\ref{ch:dpsformer} reports CSI rising from $0.050$ to $0.067$ at the 50\,mm/6h
+threshold, that is a 34\% relative improvement on a task where the operational baseline
+scores $0.012$. Judge these numbers relative to each other, never against an intuition
+borrowed from classification accuracy.
+\end{keyidea}
+
+\section{POD, FAR, and the trade-off between them}
+\begin{equation}
+\mathrm{POD} = \frac{H}{H+M} \qquad\qquad
+\mathrm{FAR} = \frac{F}{H+F} \qquad\qquad
+\mathrm{Bias} = \frac{H+F}{H+M}
+\end{equation}
+
+\begin{symbols}
+\begin{tabular}{@{}ll@{}}
+POD & Probability of Detection --- of all real events, what fraction did you catch? Higher is better. \\
+FAR & False Alarm Ratio --- of all your warnings, what fraction were wrong? Lower is better. \\
+Bias & Frequency bias --- are you crying wolf ($>1$) or too quiet ($<1$)? Perfect $=1$. \\
+\end{tabular}
+\end{symbols}
+
+\begin{plainwords}
+POD and FAR pull against each other. Predict heavy rain everywhere and POD hits 1.0 --- you
+caught every event --- while FAR approaches 1.0 as well, because almost every warning was
+wrong. Predict nothing and FAR is undefined but POD is 0. CSI is popular precisely because
+it punishes both failure modes at once. When you read a results table, always check POD and
+FAR together: a model that raised POD by inflating false alarms has not improved.
+\end{plainwords}
+
+\section{Metrics that correct for luck: ETS, HSS, SEDI}
+Some hits happen by chance. A forecast that randomly flags 10\% of pixels will hit some real
+events. These metrics subtract that luck:
+
+\begin{equation}
+\mathrm{ETS} = \frac{TP - TP_{\text{random}}}{TP + FN + FP - TP_{\text{random}}}
+\end{equation}
+
+ETS (Equitable Threat Score) is CSI with the chance hits removed; it ranges from $-1/3$ to 1.
+HSS (Heidke Skill Score) does the same job on a different scale, with 0 meaning "no better
+than chance."
+
+For genuinely rare events, both still degrade, so meteorologists use SEDI:
+\begin{equation}
+\mathrm{SEDI} = \frac{\ln F_r - \ln H_r + \ln(1-H_r) - \ln(1-F_r)}
+{\ln F_r + \ln H_r + \ln(1-H_r) + \ln(1-F_r)}
+\end{equation}
+where $H_r$ is the hit rate (=POD) and $F_r$ the false alarm \emph{rate}.
+
+\begin{plainwords}
+SEDI is built so that its value does not automatically collapse just because the event is
+rare. That property --- being "base-rate independent" --- is why Chapter~\ref{ch:dpsformer}
+reports it for the 50\,mm/6h class. You do not need the algebra; you need to know it is the
+fairest available score for very rare events.
+\end{plainwords}
+
+\section{Metrics that forgive small position errors: FSS}
+If a model predicts a storm perfectly but one pixel to the left, pixel-wise metrics punish it
+twice --- once for a miss, once for a false alarm.
+
+\begin{jargon}
+\textbf{Double penalty} --- exactly this problem. It is the reason models learn to blur their
+forecasts: a vague grey smear is punished less than a sharp forecast in slightly the wrong
+place. Blurring is the single most common failure in this field, and several papers here
+exist only to fight it.
+\end{jargon}
+
+The Fractions Skill Score compares \emph{fractions of rain within a neighbourhood} (say
+$7\times7$ pixels) instead of exact pixels:
+\begin{equation}
+\mathrm{FSS} = 1 - \frac{\sum (P-T)^2}{\sum P^2 + \sum T^2}
+\end{equation}
+with $P$ the predicted fraction in the window and $T$ the true fraction. 1 is perfect.
+
+\begin{plainwords}
+"Did you get roughly the right amount of rain in roughly the right area?" A forecast
+displaced by one pixel scores well on FSS and badly on CSI. Reporting both is honest
+practice; a model whose CSI is mediocre but FSS is strong is placing storms slightly off,
+not inventing them.
+\end{plainwords}
+
+\section{IoU and Dice}
+Treating "pixels above a threshold" as a shape, we can measure shape overlap:
+\begin{equation}
+\mathrm{IoU} = \frac{|\mathcal P \cap \mathcal G|}{|\mathcal P \cup \mathcal G|}
+\qquad\qquad
+\mathrm{Dice} = \frac{2|\mathcal P \cap \mathcal G|}{|\mathcal P| + |\mathcal G|}
+\end{equation}
+with $\mathcal P$ the predicted set of pixels and $\mathcal G$ the true set;
+$\cap$ is overlap, $\cup$ is the combined area.
+
+\begin{plainwords}
+IoU is "overlap divided by total area covered by either" --- identical in spirit to CSI, and
+in fact IoU and CSI are the same formula written differently. Dice counts the overlap twice
+and is slightly more forgiving. Both matter here because, as Chapter~\ref{ch:panet} shows,
+Dice can be used as a \emph{loss function}, and unlike MSE it does not let a huge dry
+background drown out a small wet region.
+\end{plainwords}
+
+\section{Summary: which metric answers which question}
+\begin{center}\small
+\begin{tabular}{@{}lp{9cm}@{}}
+\toprule
+Metric & The question it answers \\
+\midrule
+CSI / TS & Overall skill on rare events, ignoring correct dry pixels \\
+POD & What fraction of real events did I catch? \\
+FAR & What fraction of my warnings were wrong? \\
+Bias & Am I over- or under-forecasting overall? \\
+ETS / HSS & Am I better than random guessing? \\
+SEDI & Skill on very rare events, without rarity flattering or penalising me \\
+FSS & Am I roughly right in roughly the right place? \\
+IoU / Dice & Do my rain shapes overlap the true rain shapes? \\
+RMSE / MAE & Average size of numerical error (dominated by the dry majority --- treat with suspicion) \\
+CRPS & Quality of a \emph{probabilistic} forecast, not just a single guess \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\begin{lesson}
+For our project the operative metrics are CSI-type scores at heavy thresholds. This has a
+direct consequence: RMSE improvements mean very little, and a change that improves RMSE while
+flattening extremes is a regression, not progress. Several papers in Part II proudly report
+\emph{worse} RMSE alongside much better extreme-CSI, and are right to.
+\end{lesson}

@@ -1,0 +1,76 @@
+\documentclass[main.tex]{subfiles}
+\begin{document}
+
+\chapter{Leadsee-Precip: Information-Balanced Loss Weighting}\label{ch:leadsee}
+
+\noindent\textbf{Paper:} \emph{Leadsee-Precip: A Deep Learning Diagnostic Model for Precipitation}, arXiv:2411.12640. \url{https://arxiv.org/pdf/2411.12640}
+
+\section{Problem and motivation}
+Global AI weather models (GraphCast, Pangu, FuXi) do well on smooth variables but poorly on
+precipitation, especially heavy events, because (a) ERA5 precipitation is biased and (b)
+MSE training under a long tail optimizes for moderate rain. Leadsee-Precip diagnoses
+precipitation from circulation fields, trains against satellite-derived rain (CMORPH), and
+introduces an \emph{information-balance} (IB) loss weighting.
+
+\section{Input data}
+69 channels: $Z,Q,T,U,V$ at 13 pressure levels + $U_{10},V_{10},T_{2m}$, MSLP;
+$0.25^\circ$ global ($721\times1440$, 60$^\circ$S--60$^\circ$N); target = 6-h accumulated
+CMORPH satellite precipitation (not ERA5). China fine-tune: CROA 5\,km analysis;
+validation vs.\ $\sim$10{,}470 stations.
+
+\section{Architecture}
+3-D ConvNets for upper-air stacks (capturing vertical correlation), 2-D ConvNets for
+surface; concatenation with a 3-channel learnable static layer; encoder $\to$ bottleneck of
+16 MogaNet blocks $\to$ decoder; two shortcut connections; PixelShuffle upsampling for the
+5\,km China model (fine-tuned with LoRA on the bottleneck FC layers + decoder convs).
+\begin{align}
+x_{\text{ua}},x_{\text{sa}}&=\mathrm{Conv3D}(X_{\text{ua}}),\ \mathrm{Conv2D}(X_{\text{sa}}),\\
+h&=\mathrm{MogaNet}([x_{\text{ua}},x_{\text{sa}},s]),\qquad
+P=\mathrm{Upsample}(h)+\text{shortcut}.
+\end{align}
+
+\section{The Information-Balance loss (core idea)}
+Precipitation values are binned into 92 adaptive-width bins with empirical probability
+$P(y_i)$; each bin's loss weight is its self-information raised to a temperature $\tau$:
+\begin{equation}
+W_i=\frac{\big[-\log P(y_i)\big]^{\tau}}{\sum_j\big[-\log P(y_j)\big]^{\tau}},\qquad \tau=2,
+\qquad
+\mathcal L=\sum_i W_i\,(y_i-\hat y_i)^2 .
+\end{equation}
+\begin{plainwords}
+Shannon's idea applied to rain: a 100\,mm event is ``surprising,'' so it carries more
+information, so it gets proportionally more gradient. The temperature $\tau$ sharpens the
+contrast between common and rare bins; $\tau=2$ was chosen by ablation.
+\end{plainwords}
+
+\begin{figure}[h]\centering
+\begin{tikzpicture}[node distance=5mm and 9mm]
+\node[data] (in) {69-ch circulation\\$0.25^\circ$ global};
+\node[block, right=of in] (fe) {3D/2D Conv\\feature extraction};
+\node[block, right=of fe] (mid) {Encoder $\to$\\16 MogaNet\\$\to$ Decoder};
+\node[block, right=of mid] (up) {Upsample\\(+PixelShuffle 5\,km)};
+\node[data, right=of up] (out) {6-h precip};
+\node[loss, below=6mm of mid] (l) {IB-weighted MSE, $W_i\propto[-\log P(y_i)]^{2}$, 92 bins};
+\draw[arr] (in)--(fe); \draw[arr] (fe)--(mid); \draw[arr] (mid)--(up); \draw[arr] (up)--(out);
+\draw[arr,dashed] (out)|-(l);
+\draw[arr] (fe) to[bend right=20] (up);
+\end{tikzpicture}
+\caption{Leadsee-Precip: one network; the task division lives entirely in the loss weights.}
+\end{figure}
+
+\section{Metrics and results}
+TS and FSS ($7\times7$ window) at 0.1/1/5/10/25/50/100\,mm/6h. Global: TS 0.185, FSS 0.570
+at 25\,mm/6h. Vs.\ others (qualitative): best heavy-rain accuracy $>50$\,mm/24h among
+DL models; coupling to FuXi forecasts degrades skill (circulation errors propagate);
+overestimates drizzle $<1$\,mm/6h. LoRA fine-tune: TS $+0.03$--$0.04$ across thresholds.
+
+\begin{lesson}
+IB weighting is the cleanest loss-only baseline for us: derive $P(y)$ from GPM training
+labels (per our derive-hyperparams-from-data rule), pick $\tau$ by CV, one-line change.
+It should be run as the \emph{control} against which the binned-expert architecture must
+justify itself: if experts don't beat IB-weighted single-model, they aren't earning their
+transfer risk. Also a caution: their drizzle overestimation shows aggressive tail weighting
+buys heavy-rain skill by degrading the head --- watch the light-rain bins.
+\end{lesson}
+
+\end{document}

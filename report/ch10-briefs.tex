@@ -1,0 +1,63 @@
+\documentclass[main.tex]{subfiles}
+\begin{document}
+
+\chapter{Brief Profiles: VMU-Diff, Huayu, Spatial MoE}\label{ch:briefs}
+
+These three papers are included for completeness of the pattern space; public detail is
+thinner than for the chapters above, so each is summarized compactly.
+
+\section{VMU-Diff --- coarse-to-fine multi-source diffusion}
+\emph{arXiv:2605.14597.} \url{https://arxiv.org/pdf/2605.14597}
+
+\textbf{Idea:} fuse radar (reflectivity, velocity, differential reflectivity, multiple
+elevations) and satellite (IR brightness temperature, VIS, water vapour), predict a
+deterministic coarse mean, then refine with a conditional diffusion model.
+\begin{align}
+\hat Y_{\text{coarse}}&=f_{\text{det}}(X_{\text{radar}},X_{\text{sat}}),\\
+q(y_t\mid y_0)&=\sqrt{\bar\alpha_t}\,y_0+\sqrt{1-\bar\alpha_t}\,\epsilon,\qquad
+p_\theta(y_{t-1}\mid y_t)=\mathcal N(y_{t-1};\mu_\theta(y_t,t,c),\sigma_t^2 I),
+\end{align}
+condition $c=(\hat Y_{\text{coarse}},X_{\text{radar}},X_{\text{sat}})$. Loss
+$\mathcal L=\mathcal L_{\text{det}}+\lambda\mathcal L_{\text{diff}}$ with
+$\mathcal L_{\text{diff}}=\mathbb E_{t,\epsilon}\lVert\epsilon-\epsilon_\theta(y_t,t,c)\rVert^2$.
+Metrics CSI/POD/FAR/CRPS; diffusion adds $\sim$5--15\% CRPS over coarse-only.
+\begin{plainwords}
+Same coarse-mean-then-sharpen skeleton as RectiCast, but the sharpener is a diffusion model
+and the novelty is multi-sensor fusion feeding the conditioning.
+\end{plainwords}
+
+\section{Huayu --- IR-only real-time GEO estimation}
+\emph{arXiv:2512.15222.} \url{https://arxiv.org/abs/2512.15222}
+
+FengYun-4B infrared only, 120$^\circ\times$120$^\circ$, 15-min / $0.05^\circ$ (finer than
+IMERG's 30-min/$0.1^\circ$). Validated against gauges: CSI 0.693 vs.\ IMERG Final 0.670
+($+3.43\%$). Architecture detail is not public in the abstract, but the headline claim
+matters: \emph{IR-only can beat multi-sensor microwave products}, echoing Oya.
+\begin{lesson}
+Reinforces that our IR-only input is not a handicap --- two independent teams (Oya, Huayu)
+show GEO-IR models matching or beating the gauge-corrected PMW gold standard. The ceiling
+is high; the bottleneck is architecture and loss, not the sensor.
+\end{lesson}
+
+\section{Spatial Mixture-of-Experts}
+\emph{arXiv:2211.13491 (NeurIPS 2022).} \url{https://arxiv.org/abs/2211.13491}
+
+Introduces a sparsely-gated SMoE layer that ``learns spatial structure in the input domain
+and routes experts at a fine-grained level'' --- i.e.\ the gate depends on \emph{location},
+breaking translation equivariance on purpose (weather is not translation-invariant: the
+ITCZ, orography, coastlines are fixed). Training uses a \emph{self-supervised routing loss}
+plus \emph{damping of expert errors}; reports state-of-the-art medium-range weather
+prediction. Full equations require the PDF.
+\begin{plainwords}
+Where PA-Net routes by how-much-it-rains, Spatial MoE routes by where-on-the-map-you-are.
+Both reject the assumption that one shared function fits all pixels.
+\end{plainwords}
+\begin{lesson}
+A location-aware gate is an alternative axis to intensity for us: certain geographies (our
+disjoint eval climates) may deserve their own experts. But given our binding transfer
+constraint and disjoint train/eval climates, a location gate is the \emph{riskiest} option
+--- it can memorize training geography and fail on unseen climates. Prefer intensity gating,
+which is climate-agnostic.
+\end{lesson}
+
+\end{document}

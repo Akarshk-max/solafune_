@@ -1,0 +1,8 @@
+# Large binary artifacts — exceed or strain GitHub limits (~483 MB total)
+# viz_pack_v15_val.npz alone is 268 MB; GitHub hard-rejects files >100 MB.
+*.npz
+*.pth
+*_best*.zip
+*.pyc
+__pycache__/
+.ipynb_checkpoints/

@@ -1,0 +1,85 @@
+\documentclass[11pt,a4paper,openany]{book}
+\usepackage[margin=2.4cm]{geometry}
+\usepackage{amsmath,amssymb,amsfonts,mathtools}
+\usepackage{booktabs,longtable,array,multirow}
+\usepackage{graphicx,xcolor}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,fit,shapes.geometric,calc,backgrounds,decorations.pathreplacing}
+\usepackage{enumitem}
+\usepackage{framed}
+\usepackage{caption}
+\usepackage[colorlinks=true,linkcolor=blue!60!black,urlcolor=blue!60!black]{hyperref}
+
+% ---------- diagram styles ----------
+\tikzset{
+  data/.style={draw, rounded corners=2pt, fill=blue!8, minimum height=8mm, align=center, font=\small},
+  block/.style={draw, rounded corners=2pt, fill=orange!12, minimum height=8mm, align=center, font=\small},
+  expert/.style={draw, rounded corners=2pt, fill=green!12, minimum height=8mm, align=center, font=\small},
+  gate/.style={draw, diamond, aspect=2.2, fill=red!12, align=center, font=\small, inner sep=1pt},
+  loss/.style={draw, rounded corners=2pt, fill=purple!12, minimum height=8mm, align=center, font=\small},
+  note/.style={font=\scriptsize\itshape, align=center, text=black!60},
+  arr/.style={-{Stealth[length=2.5mm]}, thick},
+}
+
+% ---------- teaching boxes ----------
+% Lightweight: a coloured left rule + coloured bold title. Uses `framed`, which is
+% far cheaper than tcolorbox and still breaks across pages. Keeps compile time low
+% enough for Overleaf's free-tier timeout.
+\newlength{\teachrule}\setlength{\teachrule}{2.2pt}
+
+\makeatletter
+\newenvironment{teachbox}[2]{%
+  \par\addvspace{2.4ex}%
+  \setlength{\FrameSep}{0pt}%
+  \def\FrameCommand{{\color{#1}\vrule width \teachrule}\hspace{8pt}}%
+  \MakeFramed{\advance\hsize-\width \FrameRestore}%
+  \noindent{\color{#1}\bfseries #2}\par\nobreak\vspace{0.6ex}%
+}{%
+  \par\endMakeFramed\addvspace{2.4ex}%
+}
+\makeatother
+
+\newenvironment{plainwords}{\begin{teachbox}{yellow!45!black}{In plain words}}{\end{teachbox}}
+\newenvironment{symbols}{\begin{teachbox}{blue!55!black}{What every symbol means}}{\end{teachbox}}
+\newenvironment{worked}{\begin{teachbox}{black!60}{Worked example with real numbers}}{\end{teachbox}}
+\newenvironment{keyidea}{\begin{teachbox}{red!60!black}{The one idea to remember}}{\end{teachbox}}
+\newenvironment{lesson}{\begin{teachbox}{green!45!black}{What this means for our problem (IR $\to$ GPM rainfall)}}{\end{teachbox}}
+\newenvironment{jargon}{\begin{teachbox}{violet!60!black}{Jargon decoder}}{\end{teachbox}}
+
+\newcommand{\shape}[1]{\texttt{\small #1}}
+
+\title{\Huge Ten Ways to Split a Rainfall Problem\\[2ex]
+\Large A From-Scratch Booklet on Mixture-of-Experts and\\
+Divide-and-Conquer Architectures for Precipitation Forecasting\\[3ex]
+\normalsize Assumes no prior knowledge of deep learning}
+\author{Compiled for the FlashFloods project}
+\date{July 2026}
+
+\begin{document}
+\maketitle
+\tableofcontents
+
+\part{Foundations}
+\subfileplaceholder{p00-howtoread}
+\subfileplaceholder{p01-basics}
+\subfileplaceholder{p02-architectures}
+\subfileplaceholder{p03-training}
+\subfileplaceholder{p04-metrics}
+\subfileplaceholder{p05-problem}
+
+\part{The Ten Architectures}
+\subfileplaceholder{c01-oya}
+\subfileplaceholder{c02-dpsformer}
+\subfileplaceholder{c03-panet}
+\subfileplaceholder{c04-leadsee}
+\subfileplaceholder{c05-kgmoe}
+\subfileplaceholder{c06-mpmoe}
+\subfileplaceholder{c07-wadepre}
+\subfileplaceholder{c08-recticast}
+\subfileplaceholder{c09-refine}
+\subfileplaceholder{c10-spatialmoe}
+
+\part{Putting It Together}
+\subfileplaceholder{s01-synthesis}
+
+\end{document}

@@ -1,0 +1,94 @@
+\documentclass[main.tex]{subfiles}
+\begin{document}
+
+\chapter{Oya: Two-Stage Detection + Regression from Geostationary IR}\label{ch:oya}
+
+\noindent\textbf{Paper:} \emph{Oya: Deep Learning for Accurate Global Precipitation Estimation} (NASA/Google), arXiv:2511.10562. \url{https://arxiv.org/html/2511.10562}
+
+\section{Problem and motivation}
+Quasi-global, real-time rain estimation from geostationary imagery for regions without
+radar (most of Africa). Single-IR-channel operational algorithms (PERSIANN/PDIR) are weak;
+PMW-based IMERG is accurate but latent. Oya learns from the full GEO spectrum against
+spaceborne radar truth.
+
+\section{Input data --- \emph{the closest setup to ours}}
+\begin{itemize}[nosep]
+\item GEO satellites: GOES-16/18 (ABI), Meteosat-9/10 (SEVIRI), Himawari-8/9 (AHI);
+  coverage 60$^\circ$N--60$^\circ$S.
+\item Channels: VIS 0.47/0.51/0.64\,$\mu$m; NIR 0.86--2.3\,$\mu$m; IR 3.9--13.3\,$\mu$m
+  (water vapour levels, cloud phase, window channels) --- i.e.\ all bands, not just 10.7\,$\mu$m.
+\item Grid: 5\,km equirectangular; $128\times128$ patches (640\,km)$^2$.
+\item Truth: GPM CORRA v07 (DPR dual-frequency radar, 5\,km) --- sparse swaths, so a validity
+  mask $m_{ij}$ restricts the loss; IMERG Final v07B used for \emph{pre-training} only.
+\end{itemize}
+
+\section{Architecture: two U-Nets, multiplied}
+\begin{equation}
+f(\boldsymbol\theta,\mathbf x)=f_1(\theta_1,\mathbf x)\cdot f_2(\theta_2,\mathbf x),
+\end{equation}
+$f_1$: U-Net rain/no-rain classifier (sigmoid, threshold 0.2\,mm/h);
+$f_2$: U-Net regressor predicting $\log$ rain rate, trained \emph{only on raining pixels},
+output exponentiated. Identical U-Net topologies (encoder--decoder + skips), AdamW.
+\begin{plainwords}
+One network answers ``is it raining here?'', the other ``given that it rains, how much?''.
+Multiplying them means the regressor never wastes capacity on the 95\% dry pixels, and the
+log-space target tames the power-law intensity distribution.
+\end{plainwords}
+
+\begin{figure}[h]\centering
+\begin{tikzpicture}[node distance=5mm and 9mm]
+\node[data] (in) {GEO patch\\$128^2\times C$ (VIS+NIR+IR)};
+\node[block, above right=4mm and 10mm of in] (c) {U-Net $f_1$\\detection};
+\node[expert, below right=4mm and 10mm of in] (q) {U-Net $f_2$\\$\log$-rate QPE};
+\node[block, right=40mm of in] (mul) {$f_1\cdot f_2$};
+\node[data, right=of mul] (out) {rain rate\\mm/h, 5\,km};
+\node[loss, below=6mm of c, xshift=-6mm] (l1) {masked weighted BCE};
+\node[loss, below=6mm of q, xshift=-2mm] (l2) {masked $L_2$ in log-space\\$\times$ LDS weights};
+\draw[arr] (in)--(c); \draw[arr] (in)--(q);
+\draw[arr] (c)--(mul); \draw[arr] (q)--(mul); \draw[arr] (mul)--(out);
+\draw[arr,dashed] (c)--(l1); \draw[arr,dashed] (q)--(l2);
+\end{tikzpicture}
+\caption{Oya: hard two-stage split --- occurrence $\times$ conditional intensity --- supervised only inside GPM CORRA swaths.}
+\end{figure}
+
+\section{Loss functions}
+Classification (18:1 imbalance, class weights $w_{\text{pos}},w_{\text{neg}}$):
+\begin{equation}
+\mathcal L_1=-\!\!\sum_{ij:\,m_{ij}=1}\!\! w_{\text{pos}}\,y_{ij}\log\hat p_{ij}
++w_{\text{neg}}(1-y_{ij})\log(1-\hat p_{ij}).
+\end{equation}
+Regression with Label Distribution Smoothing (LDS):
+\begin{equation}
+\mathcal L_2=\!\!\sum_{ij:\,y_{ij}>0.2}\!\! w_{ij}\big(\log\hat P_{ij}-\log P_{ij}\big)^2,
+\qquad w_{ij}=\frac{1}{\hat\rho(y_{ij})},\quad
+\hat\rho(y)=\frac1n\sum_k K(y-y_k,\sigma),
+\end{equation}
+i.e.\ inverse kernel-density weights so rare heavy rates count more.
+\begin{plainwords}
+LDS = smooth the histogram of rain rates with a Gaussian kernel, then weight each pixel's
+loss by one over that smoothed density. Heavy rates are rare $\Rightarrow$ low density
+$\Rightarrow$ big weight.
+\end{plainwords}
+
+\section{Metrics and thresholds}
+CSI, POD, FAR, frequency bias at light $\ge0.2$, medium $\ge1.0$, heavy $\ge2.4$,
+extreme $\ge7.0$\,mm/h, always against CORRA.
+
+\section{Results and ablations}
+Africa: CSI 0.521 vs.\ IMERG Final 0.414, IMERG Early 0.447, CRR 0.212 --- an IR-only model
+\emph{beating} the gauge-corrected PMW product at light/medium rates. Ablations (CSI
+light/extreme): all channels vs.\ 10.7\,$\mu$m only $0.490/0.205$ vs.\ $0.319/0.145$;
+LDS on/off: extreme $0.205$ vs.\ $0.148$ ($+0.057$) with zero cost at light rates;
+IMERG pre-training $+0.03$ everywhere; patch size saturates at $64^2$ (320\,km context).
+
+\begin{lesson}
+Oya is our problem, solved at global scale: GEO IR $\to$ GPM radar truth, sparse-swath
+masked loss, log-space regression, detection-times-intensity factorization. Three
+numbers to remember: full spectral stack $\gg$ single IR channel; LDS buys $+0.06$ CSI at
+extremes for free; $\sim$320\,km of context is enough (matches our 41-grid finding that
+motion/advection is negligible --- context, not flow, carries the signal). The
+two-stage design is the ``bin-expert'' idea with two bins; our proposal generalizes it to
+mid/high/extreme conditional regressors.
+\end{lesson}
+
+\end{document}

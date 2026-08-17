@@ -1,0 +1,213 @@
+\chapter{KG-AMoE --- Split by Data Source, Trained in Two Phases}\label{ch:kgmoe}
+
+\begin{center}\small
+\emph{Knowledge-Guided Adaptive Mixture of Experts for Precipitation Prediction},
+arXiv:2509.11459 (2025). \url{https://arxiv.org/abs/2509.11459}
+\end{center}
+
+\noindent The architecture here is less interesting than the \emph{training procedure}, which
+solves a problem any mixture-of-experts system faces: how do you stop the experts and the
+router from confusing each other while both are learning?
+
+\section{The problem in one page}
+Weather data arrives from many sources at different resolutions --- radar, satellite, surface
+stations, model fields. Standard networks concatenate everything and treat it uniformly. The
+authors argue different sources matter differently depending on context: satellite brightness
+temperature may dominate over open ocean, surface humidity inland.
+
+So: build experts that specialise by \emph{data type} rather than by rainfall intensity, and
+let a router weight them per input.
+
+\begin{keyidea}
+This is the second family of splits: not "which intensity regime is this?" but "which
+information source should I trust here?" Both are valid divisions of labour; they answer
+different questions.
+\end{keyidea}
+
+\section{The data journey}
+NOAA data over South Florida during Hurricane Ian, 23 September to 1 October 2022:
+$100\times100$ grid at 3\,km, hourly (216 time steps), 50 vertical levels, 19 variables.
+Input window: 6 hours of history. Split 7:1:2.
+
+The 19 variables are grouped by physics --- this grouping is the "knowledge guidance" in the
+title:
+
+\begin{center}\small
+\begin{tabular}{@{}ll@{}}
+\toprule
+Group & Variables \\
+\midrule
+Momentum & wind speed, $u$-wind, $v$-wind \\
+Temperature & 2\,m temperature, dew point \\
+Moisture & precipitation rate, canopy water, moisture availability, total precip, RH \\
+Mass & cloud base pressure, cloud top pressure \\
+Cloud & cloud cover, low and medium cloud cover \\
+Radiation & GOES satellite brightness temperature (4 channels) \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\begin{plainwords}
+A caution about scope. This is nine days of one hurricane over one small region. That is a
+very small, very specific dataset. The reported improvements are real but we should not
+assume they survive a change of climate --- which is precisely the concern that dominates our
+own project. Treat the numbers as suggestive, and the \emph{method} as the contribution.
+\end{plainwords}
+
+\section{The architecture and its two-phase training}
+\begin{figure}[h]\centering
+\begin{tikzpicture}[node distance=5mm and 9mm]
+\node[data] (in) {19 variables\\6 physical groups\\6\,h history};
+\node[block, right=of in] (norm) {min--max normalise\\+ element-wise fuse};
+\node[expert, above right=7mm and 11mm of norm] (e1) {Expert 1\\\scriptsize(frozen in phase 2)};
+\node[expert, right=11mm of norm] (e2) {$\cdots$ 16 MLPs};
+\node[expert, below right=7mm and 11mm of norm] (e3) {Expert 16\\\scriptsize(frozen in phase 2)};
+\node[gate, below=12mm of norm] (r) {Router\\$w_{i,1..16}$};
+\node[block, right=36mm of norm] (sum) {$\sum_j w_{i,j}\hat y_{i,j}$};
+\node[data, right=of sum] (out) {precipitation\\rate $\hat y_i$};
+\draw[arr] (in)--(norm);
+\draw[arr] (norm)--(e1); \draw[arr] (norm)--(e2); \draw[arr] (norm)--(e3);
+\draw[arr] (norm)--(r);
+\draw[arr] (e1)--(sum); \draw[arr] (e2)--(sum); \draw[arr] (e3)--(sum);
+\draw[arr] (r)-|(sum);
+\draw[arr] (sum)--(out);
+\end{tikzpicture}
+\caption{KG-AMoE. Sixteen small MLP experts, all of which run (a \emph{dense} MoE), blended by
+a learned router. The novelty is in how they are trained.}
+\end{figure}
+
+\subsection{Phase 1: grow a diverse committee}
+Sixteen independent MLP experts. In each epoch, two experts $(i,j)$ are chosen at random, all
+others are frozen, and the pair is updated with:
+
+\begin{equation}
+\mathrm{Loss} = L_1 + L_2 - \lVert W_1 - W_2 \rVert
+\end{equation}
+
+\begin{symbols}
+\begin{tabular}{@{}ll@{}}
+$L_1, L_2$ & each expert's own MSE against the truth \\
+$W_1, W_2$ & the two experts' weight matrices \\
+$\lVert W_1-W_2\rVert$ & the distance between them (Frobenius norm) \\
+\textbf{minus} sign & we \emph{subtract} the distance, so the loss falls as they grow apart \\
+\end{tabular}
+\end{symbols}
+
+\begin{plainwords}
+Two objectives at once: each expert should be accurate ($L_1$, $L_2$ small) \emph{and} the two
+should be different from each other (distance large, and since it is subtracted, larger
+distance means lower loss).
+
+Why deliberately force disagreement? Because sixteen identical experts are worth exactly one
+expert. If they all converge to the same solution, the router has nothing meaningful to
+choose between and the whole apparatus is wasted computation. The diversity term makes
+redundancy expensive.
+\end{plainwords}
+
+\begin{worked}
+Two experts both achieving MSE 0.10, with weight distance 0.5:
+loss $= 0.10 + 0.10 - 0.5 = -0.30$.
+
+Now they specialise: expert 1 gets better on heavy rain and worse on light (MSE 0.12), expert
+2 the reverse (MSE 0.12), but their weights are now far apart, distance 2.0:
+loss $= 0.12 + 0.12 - 2.0 = -1.76$.
+
+Much lower, despite both being individually \emph{worse}. The training signal actively
+rewards specialisation at the cost of individual accuracy --- betting that the router can
+recover the loss by picking the right specialist. That bet is what an MoE is.
+\end{worked}
+
+\subsection{Phase 2: freeze the experts, train only the router}
+All 16 experts are frozen. The router learns weights and the prediction is:
+\begin{equation}
+\hat y_i=\sum_{j=1}^{E} w_{i,j}\,\hat y_{i,j},\qquad E=16
+\end{equation}
+optimised by
+\begin{equation}
+\mathrm{Loss}=\frac1N\sum_{i=1}^N\Big(\sum_{j=1}^E w_{i,j}\,\hat y_{i,j}-y_i\Big)^{2}
+\end{equation}
+
+\begin{symbols}
+\begin{tabular}{@{}ll@{}}
+$\hat y_{i,j}$ & expert $j$'s prediction for sample $i$ (fixed --- experts are frozen) \\
+$w_{i,j}$ & router weight for expert $j$ on sample $i$ --- the only thing being learned \\
+$E$ & number of experts, 16 \\
+$N$ & samples in the batch \\
+\end{tabular}
+\end{symbols}
+
+\begin{plainwords}
+Why separate the phases? Consider training both simultaneously. The router adjusts because an
+expert improved; the expert then adjusts because the router changed how much it is used; the
+router responds again. Both are chasing a moving target, and the usual outcome is router
+collapse --- it settles on whichever expert happened to be best early, that expert gets all
+the gradient, the others atrophy, and you have paid for sixteen experts to obtain one.
+
+Freezing removes the moving target entirely. The experts become sixteen fixed functions, and
+the router faces a clean, stable problem: given this input, how should I blend sixteen known
+opinions? This is far easier to fit and far harder to destabilise.
+\end{plainwords}
+
+\begin{keyidea}
+Train specialists first, freeze them, then train the combiner. This two-phase recipe is the
+most directly reusable idea in the chapter, and it maps cleanly onto our design: train
+per-bin correction experts separately, freeze them, then fit a small blender --- or skip the
+learned blender entirely and use a fixed rule.
+\end{keyidea}
+
+\section{Results}
+\begin{center}\small
+\begin{tabular}{@{}lrrr@{}}
+\toprule
+Model & MAE $\downarrow$ & MSE $\downarrow$ & RMSE $\downarrow$ \\
+\midrule
+MLP & 0.587 & 1.186 & 1.089 \\
+LSTM & 0.400 & 0.265 & 0.515 \\
+Transformer & 0.411 & 0.266 & 0.516 \\
+MoE without pre-training & 0.309 & 0.140 & 0.374 \\
+\textbf{Adaptive MoE (full)} & \textbf{0.212} & \textbf{0.057} & \textbf{0.238} \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+Ablations:
+\begin{center}\small
+\begin{tabular}{@{}lrr@{}}
+\toprule
+Variant & MAE & Degradation \\
+\midrule
+No specialisation (no diversity term) & 0.448 & $+111\%$ \\
+No pre-training (conventional joint MoE) & 0.309 & $+46\%$ \\
+Full method & 0.212 & --- \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\begin{plainwords}
+Removing the diversity term more than doubles the error --- worse than removing the two-phase
+training. Both ablations point the same way: an MoE's value comes from experts genuinely
+differing, and getting them to differ requires deliberate effort. Sixteen experts trained
+naively together are not sixteen experts.
+
+One honest caveat: these are MAE/RMSE numbers, and Chapter~\ref{ch:metrics} explained why
+those are weak measures for rainfall --- they are dominated by the common cases. This paper
+reports no CSI at heavy thresholds, so we cannot tell whether it improved extremes at all. The
+method is instructive; the evaluation is not aimed at our question.
+\end{plainwords}
+
+\begin{lesson}
+\textbf{Take the two-phase training.} For our binned experts: train each bin's corrector
+separately against its own objective, freeze them all, then fit the blender. This eliminates
+the co-adaptation instability that kills naive MoE training, and --- importantly for us --- it
+means the only jointly-learned component is a small blender with few parameters and therefore
+limited capacity to memorise training climate.
+
+\textbf{Consider skipping the learned router entirely.} Their router exists because "which
+data source matters here" has no simple rule. Our splitting variable does have one: predicted
+rainfall intensity. We can select the expert with a hard threshold, as PA-Net does for its
+budget. A fixed rule cannot overfit.
+
+\textbf{Note what we do not need.} The diversity penalty solves a problem we will not have.
+Their experts might collapse into copies because nothing distinguishes them; ours are trained
+on disjoint intensity regimes, so they are structurally forced to differ.
+\end{lesson}

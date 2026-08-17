@@ -1,0 +1,104 @@
+\chapter{How to Read This Booklet}
+
+\section{Who this is for}
+This booklet assumes you know no deep learning at all. It assumes you can read basic
+algebra --- what a sum $\sum$ means, what a function $f(x)$ is --- and nothing more.
+Every other symbol, every architecture, and every piece of jargon is built up from zero.
+
+If you already know what a convolution is, skip Part I and start at Chapter~\ref{ch:oya}.
+
+\section{The question this booklet answers}
+We want to predict rainfall. Specifically: given infrared images from a weather satellite,
+predict how hard it is raining on the ground, as measured by the GPM satellite radar.
+
+The hard part is not "predict rainfall." The hard part is that \emph{heavy rain is rare}.
+In a typical dataset, more than 80\% of the map is dry, and the truly dangerous rainfall ---
+the kind that causes flash floods --- is less than one-tenth of one percent of the data.
+A model trained normally will learn to say "barely raining" everywhere, because that answer
+is right 99\% of the time. It will be useless exactly when you need it.
+
+Ten research groups attacked this problem. All ten arrived at the same broad idea from
+different directions: \textbf{stop using one model for the whole job; split the job up and
+give each piece to a specialist.} They disagree about \emph{how} to split it. This booklet
+explains all ten splits in full.
+
+\section{How each architecture chapter is organised}
+Every chapter in Part II follows an identical seven-step structure, so you can compare
+architectures side by side:
+
+\begin{enumerate}[leftmargin=2em]
+\item \textbf{The problem in one page} --- what was broken, in plain language.
+\item \textbf{The data journey} --- what goes in, what comes out, and the exact shape of
+      the numbers at every step. You will always be able to answer "what is flowing through
+      this arrow right now?"
+\item \textbf{The architecture, step by step} --- every module, in order, with a diagram.
+\item \textbf{Every equation, decoded} --- the equation as printed in the paper, then a
+      symbol-by-symbol table, then a plain-words restatement, and where useful a worked
+      example with real numbers.
+\item \textbf{The loss function} --- how the model is told it is wrong, which is where most
+      of the long-tail cleverness lives.
+\item \textbf{Results} --- did it work, and by how much.
+\item \textbf{What to steal} --- what transfers to our problem, and what does not.
+\end{enumerate}
+
+\section{The boxes}
+Six kinds of coloured box appear throughout:
+
+\begin{plainwords}
+Restates the maths in ordinary English. If you read nothing else, read these.
+\end{plainwords}
+
+\begin{symbols}
+A table defining every single symbol in the equation above it. No symbol is ever left
+undefined.
+\end{symbols}
+
+\begin{worked}
+Plugs actual numbers into the equation so you can see it compute.
+\end{worked}
+
+\begin{jargon}
+Translates a piece of research vocabulary into normal words the first time it appears.
+\end{jargon}
+
+\begin{keyidea}
+The single sentence worth remembering from a section.
+\end{keyidea}
+
+\begin{lesson}
+How this specific idea applies to our infrared-to-GPM rainfall problem.
+\end{lesson}
+
+\section{Notation used everywhere}
+These conventions hold throughout the booklet.
+
+\begin{center}\small
+\begin{tabular}{@{}ll@{}}
+\toprule
+Symbol & Meaning \\
+\midrule
+$x$ & an input (a satellite image, a patch of data) \\
+$y$ & the true answer we want (the observed rainfall) \\
+$\hat y$ & the model's guess (the "hat" always means \emph{predicted}) \\
+$\theta$ & all the adjustable numbers inside the model, collectively \\
+$f_\theta(x)$ & the model: a function with knobs $\theta$, applied to input $x$ \\
+$\mathcal L$ & the loss: a single number saying how wrong the model is \\
+$\mathbb E[\cdot]$ & the average of the thing inside, over many examples \\
+$N$ & how many examples/pixels we are averaging over \\
+$i,j$ & indices --- which pixel, row $i$ and column $j$ \\
+$H,W$ & height and width of an image, in pixels \\
+$C$ & number of channels (see Section~\ref{sec:tensor}) \\
+$T$ & number of time steps (frames) \\
+$\sum_{i=1}^{N}$ & "add up, for $i$ going from 1 to $N$" \\
+$\lVert a-b\rVert$ & the distance between $a$ and $b$ \\
+$\propto$ & "is proportional to" \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\section{A warning about reading research papers}
+Papers report improvements in numbers like "CSI 0.067 versus 0.050." That looks tiny. It is
+not. Chapter~\ref{ch:metrics} explains why a CSI of 0.067 on extreme rainfall is a
+substantial result, and why accuracy --- the metric everyone reaches for first --- is
+completely useless for this problem. Read that chapter before you judge any result table
+in this booklet.

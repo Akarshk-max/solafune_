@@ -1,0 +1,170 @@
+\documentclass[main.tex]{subfiles}
+\begin{document}
+
+\chapter{PA-Net: Precipitation-Adaptive Mixture-of-Experts}\label{ch:panet}
+
+\noindent\textbf{Paper:} \emph{PA-Net: Precipitation-Adaptive Mixture-of-Experts for Long-Tail Rainfall Nowcasting}, arXiv:2603.13818 (2026). \url{https://arxiv.org/abs/2603.13818}
+
+\section{Problem and motivation}
+Two bottlenecks: (i) million-scale spatiotemporal tokens from multivariate atmospheric
+fields exceed practical Transformer capacity; (ii) extreme long-tail imbalance --- more than
+80\% of grid cells record negligible rain while heavy-to-torrential events are $<0.1\%$ of
+observations. Uniform-capacity models allocate representation in proportion to sample
+\emph{frequency}; PA-Net inverts this and ties the computational budget to rainfall
+\emph{intensity}.
+
+\section{Input data and channels}
+\begin{itemize}[nosep]
+\item ERA5, 2016--2018 train / 2019 val / 2020 test; regional crop $221\times281$ cells
+  (140$^\circ$E--70$^\circ$W, 0--55$^\circ$N), native $0.25^\circ$; also WeatherBench.
+\item 12-hourly variables: accumulated precipitation (target), relative humidity, air
+  temperature, $u$-wind, $v$-wind, each at 500/850/1000\,hPa.
+\item Lead time up to 6\,h, evaluated hourly; look-back of $s$ snapshots.
+\item Intensity categories (ERA5 frequency): rainless $[0,0.1)$ 80.76\%, light $[0.1,4)$
+  18.22\%, moderate $[4,13)$ 0.96\%, heavy $[13,25)$ 0.06\%, rainstorm $[25,\infty)$ 0.006\%.
+\end{itemize}
+
+\section{Architecture}
+\subsection{Task formulation}
+\begin{equation}
+\hat{\mathbf R}_{t+1},\dots,\hat{\mathbf R}_{t+j}
+= \mathcal F\!\left(\mathbf M_{t-s+1},\dots,\mathbf M_{t},\;
+\mathbf R^{\text{prior}}_{t+1},\dots,\mathbf R^{\text{prior}}_{t+j},\;\boldsymbol\Omega\right),
+\end{equation}
+where $\mathbf M_t\in\mathbb R^{h\times w\times l}$ is the atmospheric state and
+$\boldsymbol\Omega$ encodes per-token expert allocation derived from intensity.
+\begin{plainwords}
+The model sees the last few weather maps plus a rough guess of how rainy each future frame
+will be, and a per-pixel plan ($\Omega$) of how much compute to spend where.
+\end{plainwords}
+
+\subsection{Tokenization and solar-geometric encoding}
+Patch embedding $\mathbf Z^p_t=\mathcal T(\mathbf M_t)\in\mathbb R^{h/p\times w/p\times d}$
+(linear projection + positional embedding). A solar elevation scalar is added per grid point:
+\begin{equation}
+\alpha_t=\arccos\big(\sin\Phi\sin\delta+\cos\Phi\cos\delta\cos\omega_t\big),
+\end{equation}
+with latitude $\Phi$, solar declination $\delta$, hour angle $\omega_t$.
+\begin{plainwords}
+One number --- the sun's height in the sky --- jointly encodes where on Earth the pixel is
+and what time it is, because solar heating drives convection.
+\end{plainwords}
+
+\subsection{Dual-Axis Compressed Latent Attention (DACLA)}
+Spatial attention on convolutionally downsampled maps, then upsampled:
+\begin{align}
+\tilde X_s^{\downarrow}&=\mathrm{SConv}_{2D}(\tilde X_s)\in\mathbb R^{(B\cdot T)\times H_c\times W_c\times D},\\
+A_s&=\mathrm{LatentAttn}_s(Q_s,K_s,V_s),\qquad
+A_s^{\uparrow}=\mathrm{Upsample}_{\text{bilinear}}(A_s,(H,W)).
+\end{align}
+Temporal attention analogously with a 1-D causal conv $\mathrm{TConv}_{1D}$ compressing $T\to T_c$
+and linear upsampling back to $T$.
+\begin{plainwords}
+Full attention over every pixel and frame is too expensive, so PA-Net shrinks the maps
+first, attends in the small space, then stretches the result back --- once along space, once
+along time.
+\end{plainwords}
+
+\subsection{PA-MoE: the intensity-routed expert layer (core idea)}
+\textbf{Step 0 --- expert budget from intensity.} Two thresholds
+$\lambda_{\text{wk}}<\lambda_{\text{str}}$ (from the empirical CDF, e.g.\ 75th/95th
+percentiles) set the per-token expert count:
+\begin{equation}
+k_{\text{token}}=
+\begin{cases}
+k_{\max} & r\ge\lambda_{\text{str}},\\
+k_{\text{med}} & \lambda_{\text{wk}}\le r<\lambda_{\text{str}},\\
+k_{\min} & r<\lambda_{\text{wk}},
+\end{cases}
+\qquad k_{\max}>k_{\text{med}}>k_{\min}\ge1 .
+\end{equation}
+\textbf{Step 1 --- router affinities.}
+$\;\boldsymbol\pi_j=\mathrm{Softmax}(W_r x_j+b_r)\in\mathbb R^{N}$.
+\textbf{Step 2 --- top-$k_j$ selection.}
+$\;\hat{\boldsymbol\pi}_j^{(1:k_j)},\mathcal S_j^{(1:k_j)}=\mathrm{TopK}(\boldsymbol\pi_j,k_j)$.
+\textbf{Step 3 --- renormalized fusion.}
+\begin{equation}
+\hat x_j=\sum_{m=1}^{k_j}\tilde\pi_j^{(m)}\,E_{\mathcal S_j^{(m)}}(x_j),
+\qquad
+\tilde\pi_j^{(m)}=\frac{\hat\pi_j^{(m)}}{\sum_{m'}\hat\pi_j^{(m')}} .
+\end{equation}
+\begin{plainwords}
+Every pixel-token asks the router ``which specialists suit me?'' A dry token consults one
+specialist; a rainstorm token consults many, and their answers are blended by the router's
+confidence. Capacity follows importance, not frequency.
+\end{plainwords}
+
+\begin{figure}[h]\centering
+\begin{tikzpicture}[node distance=5mm and 8mm]
+\node[data] (in) {ERA5 frames\\$s\times h\times w\times l$};
+\node[block, right=of in] (tok) {Patchify +\\solar enc.};
+\node[block, right=of tok] (dacla) {DACLA\\spatio-temporal\\attention};
+\node[gate, right=of dacla] (gate) {router\\+ intensity\\budget $k$};
+\node[expert, above right=2mm and 8mm of gate] (e1) {Expert 1};
+\node[expert, right=8mm of gate] (e2) {$\cdots$};
+\node[expert, below right=2mm and 8mm of gate] (eN) {Expert $N$};
+\node[block, right=26mm of gate] (fuse) {weighted\\fusion};
+\node[block, right=of fuse] (dec) {Conv decoder\\+ upsample};
+\node[data, right=of dec] (out) {5-class rain\\maps $t{+}1..t{+}j$};
+\draw[arr] (in)--(tok); \draw[arr] (tok)--(dacla); \draw[arr] (dacla)--(gate);
+\draw[arr] (gate)--(e1); \draw[arr] (gate)--(e2); \draw[arr] (gate)--(eN);
+\draw[arr] (e1)--(fuse); \draw[arr] (e2)--(fuse); \draw[arr] (eN)--(fuse);
+\draw[arr] (fuse)--(dec); \draw[arr] (dec)--(out);
+\node[loss, below=6mm of dec] (loss) {Soft Dice + MoE reg.\ + intensity curriculum};
+\draw[arr, dashed] (out)--(loss);
+\end{tikzpicture}
+\caption{PA-Net pipeline. The diamond gate assigns \emph{more experts} to tokens in heavier rain.}
+\end{figure}
+
+\section{Loss functions}
+\textbf{Prediction (Soft Dice over $C_p$ intensity classes):}
+\begin{equation}
+\mathcal L_{\text{pred}}
+=1-\frac{2\sum_{c}\hat p^{(c)}_{i,j}y^{(c)}_{i,j}+\epsilon}
+{\sum_{c}(\hat p^{(c)}_{i,j})^2+\sum_{c}y^{(c)}_{i,j}+\epsilon}.
+\end{equation}
+Dice inherently down-weights the dominant dry class.
+\textbf{Routing health:} dispatch equity (coefficient of variation of expert usage
+$U_e$) and router decisiveness (mean routing entropy):
+\begin{align}
+\mathcal L_{\text{equity}}&=\frac{\mathrm{Std}(U_1/N_{\text{tok}},\dots,U_N/N_{\text{tok}})}
+{\mathrm{Mean}(\cdot)+\epsilon},\\
+\mathcal L_{\text{decisive}}&=\frac{1}{N_{\text{tok}}}\sum_j\Big(-\sum_e \pi_{j,e}\log(\pi_{j,e}+\epsilon)\Big),\\
+\mathcal L_{\text{moe}}&=\mathcal L_{\text{equity}}+\beta\,\mathcal L_{\text{decisive}},\qquad
+\mathcal L_{\text{total}}=\mathcal L_{\text{pred}}+\gamma\,\mathcal L_{\text{moe}},\;\gamma\!\approx\!10^{-2}.
+\end{align}
+\textbf{Intensity-aware curriculum:} per-pixel loss weight
+\begin{equation}
+w(r)=1+\eta\,(r/r_{\text{ref}})^{\alpha_w},
+\end{equation}
+with $\eta,\alpha_w$ ramped from zero during early training ($r_{\text{ref}}\approx$ 90th
+percentile).
+\begin{plainwords}
+Three regularizers keep the expert system healthy: no expert may sit idle (equity), the
+router must commit rather than hedge (decisiveness), and as training matures the loss
+progressively amplifies wet pixels (curriculum) so the extremes are learned late but hard.
+\end{plainwords}
+
+\section{Metrics}
+IoU per category and Threat Score $\mathrm{TS}=H/(H+M+F)$ at the five category thresholds;
+hourly and 6-h aggregate.
+
+\section{Results and ablations}
+Category-averaged on ERA5 (6-h): PA-Net TS 24.62 / IoU 45.38 vs.\ best baseline TAU
+20.58 / 39.76, with 18.9M params (baselines 10--48M). Per-category IoU gains grow with
+intensity: light $+5.5$, moderate $+6.1$, heavy $+5.1$, \emph{rainstorm $+10.8$} over TAU.
+Ablation: PA-MoE alone $+2.15$ IoU / $+1.75$ TS over a vanilla Transformer; DACLA +
+curriculum add another $+2.30$ / $+1.83$.
+
+\begin{lesson}
+(1) The gains concentrate exactly where we need them --- the rarest bins --- and the
+mechanism is a \emph{hard, data-derived intensity threshold} deciding capacity, with the
+learned router only choosing \emph{which} experts, not \emph{how many}. That split of
+responsibilities (hand-set budget, learned identity) limits gate overfitting.
+(2) At inference the intensity that sets the budget must come from a \emph{prior} or the
+model's own prediction --- PA-Net feeds $\mathbf R^{\text{prior}}$ --- which is precisely the
+predicted-bin gating we would need. (3) Their equity/decisiveness regularizers are the
+standard fix for router collapse if we ever train a learned gate.
+\end{lesson}
+
+\end{document}

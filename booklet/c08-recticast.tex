@@ -1,0 +1,248 @@
+\chapter{RectiCast --- The Correction Expert, and the Trap in Building One}\label{ch:recticast}
+
+\begin{center}\small
+\emph{RectiCast: Rectifying Distribution Shift in Cascaded Precipitation Nowcasting},
+arXiv:2511.17628. \url{https://arxiv.org/abs/2511.17628}
+\end{center}
+
+\noindent Our plan is to build experts that \emph{correct} an existing model's predictions.
+This chapter is about the specific way that plan goes wrong, and how to avoid it. The
+architecture is exotic; the methodological lesson is essential.
+
+\section{The problem in one page}
+A common design pairs two models: a deterministic one that predicts the average outcome, and
+a generative one that adds realistic detail on top.
+
+\begin{jargon}
+\textbf{Deterministic model} --- outputs one answer, its best guess. Trained with MSE, that
+best guess is the \emph{average} of all plausible futures --- which is why such forecasts look
+blurry. \textbf{Generative model} --- outputs a sample from the distribution of plausible
+futures. Sharper and more realistic, but any single sample may be wrong in detail.
+\textbf{Cascade} --- chaining them: deterministic first for the broad picture, generative
+second for texture.
+\end{jargon}
+
+The failure: the deterministic model's output does not degrade gracefully. At 5 minutes ahead
+it is sharp; at 60 minutes it is a faded smear, because averaging over an increasingly wide
+range of possible futures washes out contrast.
+
+\begin{plainwords}
+So the generative stage receives inputs whose character changes systematically with lead time.
+It must simultaneously learn two unrelated things: (a) how to undo the progressive fading, and
+(b) what genuine small-scale weather variability looks like. These interfere. The paper's
+insight is to separate them: one module undoes the fading, a second adds the variability.
+\end{plainwords}
+
+\begin{keyidea}
+Formally: the deterministic model is assumed to output an unbiased posterior mean, but it does
+not --- it outputs a mean whose bias grows with lead time. Correct that bias explicitly, with
+its own dedicated module, before asking anything else to build on it.
+\end{keyidea}
+
+\section{The data journey}
+SEVIR (20{,}394 radar sequences, 2017--2020, 384\,km, 5-minute intervals) and MeteoNet
+(France, 2016--2018, 550\,km). Both downsampled to $128\times128$. Task: given 5 input frames,
+predict 20 future frames.
+
+\section{The architecture: three stages}
+\begin{figure}[h]\centering
+\begin{tikzpicture}[node distance=4mm and 7mm]
+\node[data] (in) {5 radar frames};
+\node[block, right=of in] (bb) {\textbf{1. Backbone}\\$D_{\theta_1}$ (SimVP)\\MSE-trained};
+\node[data, right=of bb] (raw) {$\mu^{\text{raw}}_i$\\\scriptsize faded, blurry};
+\node[expert, right=of raw] (rec) {\textbf{2. Rectifier}\\$\mathcal R_{\theta_2}$\\undo the fading};
+\node[data, right=of rec] (mrec) {$\mu^{\text{rec}}_i$\\\scriptsize contrast restored};
+\node[expert, below=9mm of mrec] (gen) {\textbf{3. Generator}\\$\mathcal G_{\theta_3}$\\add real variability};
+\node[data, left=of gen] (out) {$\hat y_i$\\\scriptsize sharp forecast};
+\draw[arr] (in)--(bb); \draw[arr] (bb)--(raw); \draw[arr] (raw)--(rec);
+\draw[arr] (rec)--(mrec); \draw[arr] (mrec)--(gen); \draw[arr] (gen)--(out);
+\draw[arr,dashed] (out) to[bend left=28] node[note,right]{previous segment} (gen);
+\end{tikzpicture}
+\caption{RectiCast. The Rectifier is a dedicated ``fix the base model'' expert --- structurally
+the same role we intend our binned experts to play.}
+\end{figure}
+
+\subsection{Flow matching, briefly}
+Both learned stages use \emph{flow matching}, a modern alternative to diffusion models.
+
+\begin{equation}
+x_t = (1-t)\epsilon + t\,x,
+\qquad
+L_{FM} = \big\lVert f_\theta(x_t,t) - (x-\epsilon)\big\rVert^2,
+\qquad
+x_{t+\Delta t} = x_t + \Delta t\,f_\theta(x_t,t)
+\end{equation}
+
+\begin{symbols}
+\begin{tabular}{@{}ll@{}}
+$\epsilon$ & pure random noise, drawn from a Gaussian \\
+$x$ & the real target image \\
+$t$ & an interpolation fraction between 0 and 1 \\
+$x_t$ & a blend: at $t=0$ pure noise, at $t=1$ the real image \\
+$x - \epsilon$ & the \emph{velocity} --- the direction from noise towards the real image \\
+$f_\theta$ & the network, trained to predict that velocity \\
+last equation & generation: start from noise and take small steps along the predicted velocity \\
+\end{tabular}
+\end{symbols}
+
+\begin{plainwords}
+Draw a straight line from a cloud of random noise to a real radar image. Pick a random point
+along that line, show it to the network, and ask "which way is the real image from here?" Do
+this for millions of points and the network learns a direction field over the whole space.
+
+To generate: start at pure noise and repeatedly step in the direction the network points.
+After enough steps you arrive at a realistic image. This is how the Generator produces sharp,
+plausible convective texture instead of a blur.
+\end{plainwords}
+
+\subsection{Stage 1: the backbone}
+\begin{equation}
+\mathcal L_{\theta_1}=\mathbb E\big(\lVert\mu^{\text{raw}}-y\rVert^2\big)
+\end{equation}
+An ordinary MSE-trained deterministic predictor. It captures broad motion and, as expected,
+fades with lead time.
+
+\subsection{Stage 2: the Rectifier --- and the key trick}
+The prediction horizon is cut into segments of $m$ frames. The Rectifier learns
+\begin{equation}
+p_{\theta_2}\big(\mu_i^{\text{rec}} \mid \mu_i^{\text{raw}},\ \mu_{i-1}^{\text{rec}},\ i\big)
+\end{equation}
+with the training target defined as
+\[
+\mu_i^{\text{rec}} = D_{\theta_1}(s_{i-1})_1
+\]
+--- the backbone's \emph{first-segment} output when fed the true preceding data.
+
+\begin{symbols}
+\begin{tabular}{@{}ll@{}}
+$\mu_i^{\text{raw}}$ & the backbone's actual (degraded) prediction for segment $i$ \\
+$\mu_i^{\text{rec}}$ & the target: what the backbone \emph{would} have said if predicting only one step ahead \\
+$\mu_{i-1}^{\text{rec}}$ & the previous segment's rectified output, for temporal consistency \\
+$i$ & the segment index --- effectively "how degraded should I expect this to be" \\
+$D_{\theta_1}(s_{i-1})_1$ & backbone applied to true preceding data, first segment taken \\
+\end{tabular}
+\end{symbols}
+
+\begin{plainwords}
+This is the cleverest definition in the chapter. What should "corrected" mean? Not the ground
+truth --- that would ask the Rectifier to solve the entire forecasting problem. Instead:
+\emph{what the backbone itself would have produced at its sharpest}, i.e. one step ahead where
+it has not yet faded.
+
+So the Rectifier's job is narrow and well-posed: "take this faded 60-minute prediction and
+make it look like a fresh 5-minute prediction." Restore contrast, nothing more. Narrow jobs
+are learnable; open-ended ones are not.
+
+Note also the conditioning on $i$. The module is told how far into the horizon it is, because
+the amount of fading to undo depends on that. It is not applying a blanket correction; it is
+applying a correction \emph{appropriate to the degree of degradation}.
+\end{plainwords}
+
+\begin{equation}
+\mathcal L_{\theta_2}=\mathbb E\Big\lVert
+\mathcal R_{\theta_2}(z_t,\mu_i^{\text{raw}},\mu_{i-1}^{\text{rec}},i,t)-(\mu_i^{\text{rec}}-\epsilon)
+\Big\rVert^2
+\end{equation}
+
+\subsection{Stage 3: the Generator}
+\begin{equation}
+\mathcal L_{\theta_3}=\mathbb E\Big\lVert
+\mathcal G_{\theta_3}(z_t,\hat y_{i-1},\mu_i^{\text{rec}},t)-(y_i-\epsilon)
+\Big\rVert^2
+\end{equation}
+Conditioned on the \emph{rectified} mean, it now only has to model genuine weather randomness.
+
+Both modules are U-Nets. Conditions enter two ways: concatenated channel-wise for fine spatial
+detail, and injected via FiLM into deep layers only for large-scale guidance --- the latter
+placement chosen so the network cannot take a shortcut by copying the condition straight to
+the output.
+
+\begin{jargon}
+\textbf{FiLM} (Feature-wise Linear Modulation) --- conditioning by generating a scale and shift
+per feature channel: $\text{output} = \gamma \cdot \text{features} + \beta$, where $\gamma$
+and $\beta$ are computed from the conditioning input. A lightweight way to let one signal
+modulate another.
+\end{jargon}
+
+\section{Results and the ablation that matters most}
+\begin{center}\small
+\begin{tabular}{@{}lrrrrr@{}}
+\toprule
+SEVIR & CSI $\uparrow$ & CSI$_4$ $\uparrow$ & CSI$_{16}$ $\uparrow$ & HSS $\uparrow$ & LPIPS $\downarrow$ \\
+\midrule
+SimVP (deterministic only) & 0.2873 & 0.3014 & 0.3335 & 0.3543 & 0.3909 \\
+DiffCast & 0.3105 & 0.3988 & 0.5641 & 0.4028 & \textbf{0.1836} \\
+CasCast & 0.3041 & 0.3836 & 0.5432 & 0.3889 & 0.1977 \\
+PercpCast & 0.3103 & 0.3946 & 0.5239 & 0.4052 & 0.1997 \\
+\textbf{RectiCast} & \textbf{0.3269} & \textbf{0.4139} & \textbf{0.5806} & \textbf{0.4201} & 0.1894 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+Now the ablation we care about:
+
+\begin{center}\small
+\begin{tabular}{@{}lrr@{}}
+\toprule
+Configuration & CSI & LPIPS \\
+\midrule
+Backbone only & 0.2873 & 0.3909 \\
+No Rectifier, generator learns $y$ directly & 0.3071 & 0.2201 \\
+No Rectifier, generator learns residual $y-\mu^{\text{raw}}$ & \textbf{0.3161} & 0.2143 \\
+No Generator (rectifier only) & 0.3016 & 0.3024 \\
+\textbf{Full model} & \textbf{0.3269} & 0.1894 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\begin{keyidea}
+Compare rows 2 and 3. Same architecture, same data, same training --- the only difference is
+whether the module predicts the target from scratch ($y$) or predicts the \emph{correction} to
+the base model's output ($y - \mu^{\text{raw}}$). Predicting the correction scores 0.3161
+versus 0.3071.
+
+For us this is decisive. Our experts must output a \textbf{residual on top of the base
+model's prediction}, not an independent prediction of rainfall. Same information, better
+formulation --- the expert only has to learn what the base model got wrong, which is a far
+smaller and better-posed function than rainfall itself.
+\end{keyidea}
+
+\section{The trap}
+There is a second lesson, implicit in how the Rectifier is trained, and it is the one most
+likely to bite us.
+
+\begin{plainwords}
+The Rectifier is trained on $\mu^{\text{raw}}$ --- the backbone's \emph{actual, degraded}
+output. It would have been far more convenient to train it on nice clean inputs derived from
+ground truth. That convenience is a trap: at inference time, ground truth does not exist. A
+corrector trained on clean inputs and deployed on messy ones is being asked a question it has
+never seen.
+
+Applied to our design: if we gate our experts by rainfall bin, and we train them using
+\textbf{true} GPM bins, then at inference --- where we must use \textbf{predicted} bins --- every
+expert receives mis-routed pixels it was never trained on. Wherever the base model
+misclassifies the bin, the wrong expert fires, on data outside its experience.
+
+The rule that follows: \textbf{train the experts on the base model's predicted bins, with all
+its errors, exactly as they will appear at inference.} It is less clean, and it is correct.
+\end{plainwords}
+
+\begin{lesson}
+Three rules for building our correction experts, all evidenced here.
+
+\textbf{1. Predict residuals, not values.} Ablation: 0.3161 versus 0.3071 for the identical
+model. Each expert should output a correction added to the base prediction.
+
+\textbf{2. Train on predicted inputs, never on ground-truth inputs.} Route using the base
+model's predicted intensity during training, so training and inference match. This is the
+single most likely way our design fails silently --- it will look excellent in validation if
+validation also uses true bins.
+
+\textbf{3. Condition on the degradation level.} Their Rectifier receives the segment index $i$
+so it knows how much correction is warranted. Our analogue is conditioning each expert on the
+base model's predicted intensity --- how far into the tail we are --- rather than assuming a
+uniform correction within a bin.
+
+The flow-matching machinery itself we can ignore: it exists to generate realistic texture for
+visual nowcasting, which is not our objective.
+\end{lesson}

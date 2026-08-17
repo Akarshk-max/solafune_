@@ -1,0 +1,108 @@
+\documentclass[main.tex]{subfiles}
+\begin{document}
+
+\chapter{DPSformer: Dual-Path Long-Tail-Aware Post-Processing}\label{ch:dpsformer}
+
+\noindent\textbf{Paper:} \emph{DPSformer: A long-tail-aware model for improving heavy rainfall prediction}, arXiv:2509.25208 (2025). \url{https://arxiv.org/abs/2509.25208}
+
+\section{Problem and motivation}
+Post-process NWP precipitation where heavy rain is rare. Central claim, validated
+empirically: computer-vision long-tail tricks (logit adjustment, focal loss, resampling)
+that recalibrate the \emph{classifier} fail here because the bottleneck is
+\emph{feature representation} of rare events, not the decision boundary. So the fix is
+architectural: a dedicated high-resolution branch whose only job is heavy-rain features.
+
+\section{Input data}
+\begin{itemize}[nosep]
+\item Inputs: ECMWF TIGGE forecasts, 27 variables --- T, $z$, $u$, $v$, $q$ at
+  500/700/850/925\,hPa + surface (2\,m T, 10\,m winds, total precip, total column water,
+  CAPE, MSLP); $0.25^\circ$, 6-h steps, $64\times64$ domain over China (2007--2012).
+\item Target: TRMM 3B42 V7, 6-h accumulations, $0.25^\circ$.
+\item Output: 6 intensity classes: $<0.1$, 0.1--3, 3--10, 10--20, 20--50, $\ge50$\,mm/6h.
+\item Splits: 2007--2010 train (11{,}688), 2011 val, 2012 test.
+\end{itemize}
+
+\section{Architecture}
+\textbf{Backbone branch:} SegFormer-b0 with progressive downsampling (global context).
+\textbf{Spatial branch:} identical Transformer blocks but \emph{no downsampling} --- fixed
+high-resolution maps preserving convective-scale detail.
+\textbf{Adaptive feature fusion:} concatenate, channel-attention reweight, then predict
+per-pixel resampling offsets from a cosine-similarity map $\mathcal S^l$ of each pixel to
+its 8 neighbours:
+\begin{align}
+\mathcal D^{l}&=\mathrm{Conv}_{3\times3}(\mathrm{Concat}(\mathcal Z^{l},\mathcal S^{l})),\\
+\mathcal A^{l}&=\mathrm{Sigmoid}(\mathrm{Conv}_{3\times3}(\mathrm{Concat}(\mathcal Z^{l},\mathcal S^{l}))),\\
+\mathcal O^{l}&=\mathcal D^{l}\cdot\mathcal A^{l}\in\mathbb R^{2G\times H\times W},
+\end{align}
+with $\mathcal Z^l$ the fused map, $G$ resampling groups; offsets let coherent interior
+features overwrite noisy boundary features.
+\begin{plainwords}
+Two parallel readers of the same 27-channel NWP input: one zooms out (backbone), one never
+zooms out (spatial branch). The fusion step then nudges each pixel to borrow features from
+the most self-consistent neighbouring location, cleaning up rain-cell boundaries.
+\end{plainwords}
+
+\begin{figure}[h]\centering
+\begin{tikzpicture}[node distance=5mm and 8mm]
+\node[data] (in) {TIGGE NWP\\27 ch, $64^2$};
+\node[block, above right=4mm and 9mm of in] (bb) {SegFormer-b0\\(downsampling)};
+\node[expert, below right=4mm and 9mm of in] (sb) {Spatial branch\\(full res, heavy-rain)};
+\node[block, right=34mm of in] (fuse) {Adaptive fusion\\(ch-attn + offsets $\mathcal O^l$)};
+\node[block, right=of fuse] (dec) {Decoder};
+\node[data, right=of dec] (out) {6-class rain map};
+\node[loss, below=6mm of bb] (l1) {$\mathcal L_{\text{main}}$: CE(LA) + Dice};
+\node[loss, below=6mm of sb] (l2) {$\mathcal L_{\text{spatial}}$: Dice + WCE(BLV)};
+\draw[arr] (in)--(bb); \draw[arr] (in)--(sb);
+\draw[arr] (bb)--(fuse); \draw[arr] (sb)--(fuse);
+\draw[arr] (fuse)--(dec); \draw[arr] (dec)--(out);
+\draw[arr,dashed] (bb)--(l1); \draw[arr,dashed] (sb)--(l2);
+\end{tikzpicture}
+\caption{DPSformer: a hard-wired two-branch split --- global context vs.\ high-resolution heavy-rain features --- with its own long-tail loss per branch.}
+\end{figure}
+
+\section{Loss functions}
+\begin{equation}
+\mathcal L_{\text{overall}}=(1-\alpha)\mathcal L_{\text{main}}+\alpha\,\mathcal L_{\text{spatial}},\quad \alpha=0.5 .
+\end{equation}
+\textbf{Spatial branch} ($\gamma=0.7$):
+$\mathcal L_{\text{spatial}}=\gamma\mathcal L_{\text{Dice}}+(1-\gamma)\mathcal L_{\text{WCE}}(\hat z)$,
+with Balancing Logit Variation noise injected per class:
+\begin{equation}
+\hat z_i^{k}=z_i^{k}+\frac{c_k}{\max_j c_j}\,\mathcal N(0,\sigma^2),\qquad
+c_k=\log\!\Big(\frac{\sum_j q_j}{q_k}\Big),\ \sigma=0.5,
+\end{equation}
+($q_k$ = class counts; rare classes get larger logit noise) and WCE weights
+$\sqrt{1/\text{freq}}$.
+\textbf{Main branch:}
+$\mathcal L_{\text{main}}=(1-\gamma)\mathcal L_{\text{CE}}(\tilde z)+\gamma\mathcal L_{\text{Dice}}$
+with logit adjustment $\tilde z_i^{k}=z_i^{k}+\tau\log\pi_k$, $\tau=0.5$ ($\pi_k$ = class
+prior). Dice merges classes 0--3 into background, keeping only heavy classes 4--5 as
+positives:
+$\mathcal L_{\text{Dice}}=1-\frac{2TP}{2TP+FP+FN}$.
+\begin{plainwords}
+The Dice loss literally only cares about heavy rain: everything below 20\,mm/6h is
+``background.'' BLV shakes rare-class logits during training so their decision regions
+widen; logit adjustment shifts scores by log-prior so rare classes aren't drowned out.
+\end{plainwords}
+
+\section{Metrics}
+CSI, ETS, POD, MAR, FAR, F1, SEDI, FSS (5-pixel window) at thresholds 0.1/3/10/20/50\,mm/6h.
+
+\section{Results and ablations}
+At $\ge50$\,mm/6h: CSI 0.067 vs.\ 0.050 (SegFormer), 0.012 (raw TIGGE); POD 0.220 vs.\
+0.126; best SEDI and F1. On top-1\% heaviest cases, CSI $\approx0.18$ ($2\times$ next best).
+Ablation: high-res features $+0.005$ CSI, dual-path $+0.005$ and POD $0.127\to0.170$, dual
+loss to 0.067/0.220. Bigger SegFormers (27M params) do \emph{not} help; DPSformer's
+feature-quality score (CH 19.7 vs.\ $\approx2.5$) explains the gap. CV long-tail methods
+transferred naively give zero or negative gains.
+
+\begin{lesson}
+This is the strongest evidence for our plan: a \emph{hard-wired} heavy-rain branch beats
+both bigger uniform models and loss-only long-tail fixes, because the failure is in the
+features. Their diagnosis transfers: our base model's heavy-rain features, not its output
+calibration, are the thing a ``very-high expert'' must replace. Also note their Dice trick
+--- collapse all non-target bins to background per branch --- which is exactly a per-expert
+loss for a binned-expert design, and needs no gate at all at train time.
+\end{lesson}
+
+\end{document}

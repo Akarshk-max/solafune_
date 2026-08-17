@@ -1,0 +1,103 @@
+\documentclass[main.tex]{subfiles}
+\begin{document}
+
+\chapter{Knowledge-Guided Adaptive Mixture of Experts}\label{ch:kgmoe}
+
+\noindent\textbf{Paper:} \emph{Knowledge-Guided Adaptive Mixture of Experts for Precipitation Prediction}, arXiv:2509.11459 (2025). \url{https://arxiv.org/abs/2509.11459}
+
+\section{Problem and motivation}
+Heterogeneous multi-source observations (radar, satellite, surface) contribute differently
+depending on spatial/temporal context, yet standard architectures treat all inputs
+uniformly. The paper builds an MoE where experts specialize per modality / physical group
+and a router learns instance-wise mixing.
+
+\section{Input data and channels}
+NOAA data over South Florida during Hurricane Ian (23 Sep--1 Oct 2022): $100\times100$ grid
+at 3\,km, hourly (216 steps), 50 vertical levels, 19 variables, grouped by domain knowledge:
+\begin{center}\small
+\begin{tabular}{@{}ll@{}}
+\toprule
+Group & Features \\
+\midrule
+Momentum & wind speed, $u$-wind, $v$-wind \\
+Temperature & 2\,m temperature, dew point \\
+Moisture & precip rate, canopy water, moisture availability, total precip, RH \\
+Mass & cloud base / cloud top pressure \\
+Cloud & cloud cover, low/medium cloud cover \\
+Radiation & GOES brightness temperature (4 channels) \\
+\bottomrule
+\end{tabular}
+\end{center}
+Input window 6\,h of history: $x_t=\{x_t^1,\dots,x_t^N\}$ (per-timestamp averages).
+Split 7:1:2.
+
+\section{Architecture}
+\subsection{Formulation and fusion}
+$Y=f(X)$ with augmented input $X'=X\cup Z$ ($Z$ = external modalities); modalities are
+min--max normalized, summed element-wise, re-normalized.
+
+\subsection{Phase 1 --- expert pre-training with diversity}
+16 independent MLP experts (ReLU). Each epoch, two experts $(i,j)$ are sampled, all others
+frozen, and the pair is updated with
+\begin{equation}
+\mathrm{Loss}=L_1+L_2-\lVert W_1-W_2\rVert,
+\end{equation}
+where $L_{1,2}$ are the two experts' MSEs and the negative weight-distance term pushes
+their parameters apart.
+\begin{plainwords}
+Experts are grown two at a time and explicitly paid to \emph{disagree} in parameter space,
+so the pool ends up with 16 genuinely different views of the data instead of 16 copies.
+\end{plainwords}
+
+\subsection{Phase 2 --- router training over frozen experts}
+Router outputs normalized weights $w_{i,j}\in[0,1]$; prediction is
+\begin{equation}
+\hat y_i=\sum_{j=1}^{E} w_{i,j}\,\hat y_{i,j},\qquad E=16,
+\end{equation}
+optimized by
+\begin{equation}
+\mathrm{Loss}=\frac1N\sum_{i=1}^N\Big(\sum_{j=1}^E w_{i,j}\hat y_{i,j}-y_i\Big)^{\!2},
+\end{equation}
+updating \emph{only} the router.
+\begin{plainwords}
+First build a diverse committee, then freeze it and train only the chairperson who decides
+how much to trust each member for each input. Decoupling the two stages prevents experts
+and router from chasing each other.
+\end{plainwords}
+
+\begin{figure}[h]\centering
+\begin{tikzpicture}[node distance=5mm and 9mm]
+\node[data] (in) {19 vars / 6 groups\\6\,h history};
+\node[block, right=of in] (norm) {min--max norm\\+ fusion};
+\node[expert, above right=6mm and 10mm of norm] (e1) {Expert 1 (frozen)};
+\node[expert, right=10mm of norm] (e2) {$\cdots$ 16 MLPs};
+\node[expert, below right=6mm and 10mm of norm] (e3) {Expert 16 (frozen)};
+\node[gate, below=10mm of norm] (r) {Router\\$w_{i,1..16}$};
+\node[block, right=32mm of norm] (sum) {$\sum_j w_j\hat y_j$};
+\node[data, right=of sum] (out) {precip rate $\hat y$};
+\draw[arr] (in)--(norm);
+\draw[arr] (norm)--(e1); \draw[arr] (norm)--(e2); \draw[arr] (norm)--(e3);
+\draw[arr] (norm)--(r);
+\draw[arr] (e1)--(sum); \draw[arr] (e2)--(sum); \draw[arr] (e3)--(sum);
+\draw[arr] (r)-|(sum);
+\draw[arr] (sum)--(out);
+\end{tikzpicture}
+\caption{KG-AMoE: two-phase training --- diversity-regularized expert pool, then a router over frozen experts.}
+\end{figure}
+
+\section{Losses, metrics, results}
+Losses as above (MSE-based, diversity term in phase 1). Metrics: MAE / MSE / RMSE
+(regression only; no thresholds). Results: Adaptive MoE MAE 0.212 vs.\ 0.309 (plain MoE),
+0.400 (LSTM), 0.587 (MLP). Ablations: removing expert specialization (diversity phase)
+doubles MAE ($0.212\to0.448$); removing pre-training costs 46\% MAE.
+
+\begin{lesson}
+The two-phase recipe --- train specialists first, freeze them, then train a light combiner
+--- is directly portable to our setting: train per-bin correction heads separately, then
+learn (or hand-set) a small blender. Freezing the experts while fitting the gate is the
+cheapest guard against co-adaptation, and a fixed blender has near-zero transfer risk.
+The diversity penalty matters most in their ablations; for us, per-bin data separation
+already enforces diversity structurally.
+\end{lesson}
+
+\end{document}

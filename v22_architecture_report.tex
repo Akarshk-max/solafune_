@@ -1,0 +1,673 @@
+\documentclass[11pt]{article}
+
+% ----------------------------------------------------------------------
+%  v22_oya_dps -- FULLY EXPANDED Architecture Report, from zero.
+%  Assumes NO prior knowledge. Every operator, module, loss and
+%  mathematical transformation is defined from first principles.
+%  Source notebook: v22_oya_dps.ipynb  (model = RainNetV22, cell 12;
+%  loss = loss_fn, cell 14).
+%  Compile:  pdflatex v22_architecture_report.tex   (or upload to Overleaf)
+% ----------------------------------------------------------------------
+
+\usepackage[a4paper,margin=2.3cm]{geometry}
+\usepackage{amsmath,amssymb,amsfonts}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{xcolor}
+\usepackage{listings}
+\usepackage{enumitem}
+\usepackage{mathtools}
+\usepackage[colorlinks=true,linkcolor=blue!55!black,urlcolor=blue!55!black]{hyperref}
+\usepackage{titlesec}
+
+\definecolor{codebg}{gray}{0.96}
+\definecolor{boxbg}{RGB}{237,245,240}
+\definecolor{warnbg}{RGB}{252,243,232}
+\definecolor{kw}{RGB}{0,90,160}
+\lstset{basicstyle=\ttfamily\small,backgroundcolor=\color{codebg},breaklines=true,
+  columns=fullflexible,frame=single,framesep=4pt,xleftmargin=6pt,keywordstyle=\color{kw}\bfseries}
+
+\titleformat{\section}{\normalfont\Large\bfseries\color{blue!35!black}}{\thesection}{0.6em}{}
+\titleformat{\subsection}{\normalfont\large\bfseries}{\thesubsection}{0.6em}{}
+\titleformat{\subsubsection}{\normalfont\bfseries}{\thesubsubsection}{0.6em}{}
+
+\newcommand{\R}{\mathbb{R}}
+\newcommand{\code}[1]{\texttt{#1}}
+\DeclareMathOperator{\erf}{erf}
+\DeclareMathOperator{\BN}{BN}
+\DeclareMathOperator{\Conv}{Conv}
+\DeclareMathOperator{\GELU}{GELU}
+\DeclareMathOperator{\Dropout}{Dropout}
+\DeclareMathOperator{\softmax}{softmax}
+\DeclareMathOperator{\softplus}{softplus}
+\DeclareMathOperator{\sigmoid}{\sigma}
+\DeclareMathOperator{\BCE}{BCE}
+\DeclareMathOperator{\Pool}{MaxBlurPool}
+\DeclareMathOperator{\AvgPool}{AvgPool}
+\DeclareMathOperator*{\Max}{max}
+
+% "In plain words" callout, dependency-light (no tcolorbox needed)
+\newcommand{\plain}[1]{\par\smallskip%
+  \noindent\colorbox{boxbg}{\parbox{\dimexpr\linewidth-2\fboxsep\relax}{%
+  \textcolor{teal}{\textbf{In plain words.}}~#1}}\par\smallskip}
+\newcommand{\remember}[1]{\par\smallskip%
+  \noindent\colorbox{warnbg}{\parbox{\dimexpr\linewidth-2\fboxsep\relax}{%
+  \textcolor{orange!60!black}{\textbf{The one thing to remember.}}~#1}}\par\smallskip}
+
+\title{\textbf{v22\_oya\_dps: The Whole Model From Zero}\\[4pt]
+\large Every module, every loss, every mathematical transformation --- explained
+assuming you know nothing about deep learning}
+\author{Source: \code{v22\_oya\_dps.ipynb} --- model \code{RainNetV22}, loss \code{loss\_fn}}
+\date{\today}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+\noindent This report explains the v22 rainfall model completely, from the meaning of a
+``grid of numbers'' up to the final loss. It answers, in order: what the model is fed and
+what it must output; every mathematical operation it is built from; the internal
+architecture of the three modules --- \textbf{placement}, \textbf{intensity}, and the
+\textbf{heavy branch}; exactly what each module takes as input; how their outputs are
+combined; and which loss function trains each part. v22 fuses two ideas: \emph{Oya}
+(split the problem into ``where does it rain?'' times ``how hard, given it rains?'') and
+\emph{DPSformer} (add a dedicated, full-resolution pathway that only ever looks at heavy
+rain). Read Sections~\ref{sec:primitives}--\ref{sec:blocks} once; after that every module
+equation will be readable at a glance.
+\end{abstract}
+
+\tableofcontents
+
+% ======================================================================
+\section{What the model does (the problem in one page)}
+\label{sec:problem}
+
+We are given recent \textbf{infrared satellite images} of the sky and must predict
+\textbf{how hard it is raining on the ground}, as measured by the GPM satellite radar.
+
+\subsection{The input}
+For one training example the model receives a stack of numbers of shape
+\[
+x \in \R^{\,31 \times 96 \times 96}.
+\]
+Read this as: a $96\times96$ square grid of little cells (like a low-resolution photo),
+and at \emph{each} cell there are $31$ numbers instead of one. Those $31$ numbers are the
+``channels'': $10$ physically-engineered quantities (cloud-top temperature, moisture,
+updraft cues, \dots) at each of $3$ recent time frames, plus $1$ time-difference channel
+($10\times3+1=31$). The grid is $96\times96$ purely because that is a convenient internal
+size divisible by $8$; the satellite scene is resized to it.
+
+\subsection{The output}
+The model must produce a rain-rate map on the competition's fixed grid,
+\[
+\hat y \in \R^{\,1 \times 41 \times 41},
+\]
+one non-negative number (millimetres per hour) at each of $41\times41$ cells.
+
+\subsection{The truth, and the mask}
+The true rainfall $y$ also has shape $1\times41\times41$. But the radar only sees a narrow
+stripe under the satellite's track, so in most cells \emph{there is no truth at all}. A
+\textbf{mask} $m\in\{0,1\}^{1\times41\times41}$ marks the cells where truth exists ($m=1$)
+and where it does not ($m=0$). Every loss is computed \emph{only where $m=1$}. The model
+still sees the whole input; it is only \emph{graded} on the stripe.
+\plain{Picture a full page (the input) with a single stripe of red ink drawn across it (the
+truth). You can only mark the homework on the stripe, but the student is allowed to read the
+whole page to figure the stripe out.}
+
+\subsection{The hard part}
+More than $80\%$ of the map is dry, and truly heavy rain is a fraction of a percent. A model
+trained naively learns to say ``barely raining'' everywhere, because that is right almost
+all the time --- and is useless exactly when a flash flood is coming. v22's entire design
+is about forcing the model to spend effort on the rare, heavy pixels.
+
+% ======================================================================
+\section{The primitives: every operation, from zero}
+\label{sec:primitives}
+
+A neural network is just a long chain of simple mathematical functions applied to grids of
+numbers. Here is every function v22 uses. Nothing else is needed.
+
+\subsection{Tensors}
+A \textbf{tensor} is an array of numbers with a shape. $\R^{C\times H\times W}$ means
+``$C$ channels, each a $H\times W$ grid''. We write a single number inside it as
+$z_{c,i,j}$: channel $c$, row $i$, column $j$.
+
+\subsection{The linear layer (a weighted sum)}
+The atom of everything. Given inputs $z_1,\dots,z_n$, a linear unit computes
+\[
+u \;=\; \Big(\textstyle\sum_{k=1}^{n} W_k\, z_k\Big) + b,
+\]
+a weighted sum of the inputs plus a constant $b$. The weights $W_k$ and bias $b$ are the
+``knobs'' the model adjusts during training. On its own it can only draw straight lines;
+that is why we need the next piece.
+
+\subsection{Activations: bending the straight line}
+An activation is a fixed, non-linear function applied to every number independently. Without
+it, stacking linear layers would still only give a straight line. v22 uses three.
+
+\paragraph{GELU (inside the body of the network).}
+\[
+\GELU(z) \;=\; z\cdot\Phi(z),\qquad
+\Phi(z)=\tfrac12\!\left(1+\erf\!\big(z/\sqrt2\big)\right),
+\]
+where $\Phi$ is the ``S-curve'' probability that a standard bell-curve draw is below $z$.
+\plain{$\GELU$ passes large positive numbers through almost unchanged, squashes large
+negative numbers to nearly zero, and smoothly interpolates in between. It is the general-purpose
+``bend'' used everywhere inside the network.}
+
+\paragraph{Sigmoid (to make a probability).}
+\begin{equation}
+\sigma(z)=\frac{1}{1+e^{-z}} \in (0,1).
+\label{eq:sigmoid}
+\end{equation}
+It turns any real number into something between $0$ and $1$, so we can read it as a
+probability. Large $z\Rightarrow$ near $1$; large negative $z\Rightarrow$ near $0$; $z=0\Rightarrow 0.5$.
+
+\paragraph{Softplus (to make a non-negative amount).}
+\begin{equation}
+\softplus(z)=\ln\!\big(1+e^{z}\big) \ge 0.
+\label{eq:softplus}
+\end{equation}
+A smooth version of ``$\max(0,z)$''. We use it whenever an output must be $\ge 0$ (rain
+amounts cannot be negative).
+
+\subsection{Convolution: the sliding window}
+This is how the network reads spatial patterns. A \textbf{convolution} slides a small
+$k\times k$ window (here $k=3$) across the grid. At each position it multiplies the window's
+weights by the pixels underneath and sums --- a linear layer applied to a little
+neighbourhood, reused at every location. One convolution turns $C_{\text{in}}$ channels into
+$C_{\text{out}}$ channels:
+\begin{equation}
+\big(\Conv^{k\times k}(z)\big)_{c',i,j}
+=\Big(\sum_{c=1}^{C_{\text{in}}}\ \sum_{a,b=-1}^{1} W_{c',c,a,b}\; z_{c,\,i+a,\,j+b}\Big)+b_{c'}.
+\label{eq:conv}
+\end{equation}
+\plain{One convolution is a pattern detector that fires wherever its little template matches
+the image, no matter where on the grid that happens. ``Padding'' means we pad the border with
+a ring of pixels so the output stays the same size as the input.}
+
+\paragraph{Dilated convolution (a window with gaps).}
+A \emph{dilation} $r$ spreads the $3\times3$ window's taps $r$ cells apart, so it covers a
+$(2r{+}1)\times(2r{+}1)$ area while still using only $9$ weights:
+\begin{equation}
+\big(\Conv^{3\times3}_{\text{dil}=r}(z)\big)_{c',i,j}
+=\Big(\sum_{c}\sum_{a,b\in\{-1,0,1\}} W_{c',c,a,b}\; z_{c,\,i+ra,\,j+rb}\Big)+b_{c'}.
+\label{eq:dconv}
+\end{equation}
+\plain{Dilation lets a layer ``see far'' (a wide context) \emph{without} shrinking the image.
+The heavy branch stacks dilations $1,2,4,8$ precisely so it can gather wide context while
+staying at full resolution. Remember this --- it is the whole trick of that branch.}
+
+\subsection{Batch-Norm and Dropout (training aids)}
+\paragraph{Batch normalisation $\BN$.} Rescales each channel to have roughly mean $0$ and
+variance $1$ across the batch, then applies a learned scale and shift. It keeps numbers in a
+sane range so training is stable. Treat it as ``auto-gain control''.
+\paragraph{Dropout.} During training only, randomly zeroes a fraction $p$ of activations each
+step. This stops the network leaning too hard on any one feature (a cheap anti-memorisation
+trick). At test time it does nothing.
+
+\subsection{Pooling: shrinking the grid}
+\label{sec:pool}
+To widen its view cheaply, an encoder repeatedly halves the grid. Naive halving (keep one of
+every four pixels) causes ``aliasing'' --- fine detail folds into corrupted coarse patterns.
+v22 uses \textbf{MaxBlurPool}: take a dense local max (keeps the strong signal), then a fixed
+smoothing blur before subsampling. With the $[1,2,1]$ binomial kernel
+$K=\frac{1}{16}\!\begin{psmallmatrix}1&2&1\\2&4&2\\1&2&1\end{psmallmatrix}$,
+\begin{equation}
+\Pool(z)=\underbrace{\big(K * \operatorname{maxpool}_{\text{stride }1}(z)\big)}_{\text{blur, then}}\!\Big\downarrow_{2},
+\end{equation}
+where $\downarrow_2$ keeps every second row and column. The result has half the height and
+width. It has \emph{zero learned parameters}.
+
+\subsection{Two rain-specific transforms: \texorpdfstring{$\log1p$}{log1p} and \texorpdfstring{$\expm1$}{expm1}}
+\label{sec:log}
+Rain rates span a huge range (0.2 mm/h drizzle to 50 mm/h downpour). To keep the model from
+ignoring light rain we work in \textbf{logarithmic space}:
+\begin{equation}
+\log1p(y)=\ln(1+y),\qquad \expm1(u)=e^{u}-1 \quad(\text{the exact inverse}).
+\label{eq:log1p}
+\end{equation}
+\plain{$\log1p$ turns ratios into differences: being wrong by ``a factor of two'' costs the
+same whether the truth is $0.5$ or $50$. The ``$+1$'' lets us handle $y=0$ safely
+($\log1p(0)=0$). $\expm1$ converts back to real mm/h at the end.}
+
+\subsection{Attention (used once, at the bottleneck)}
+\label{sec:attn}
+Attention lets every location talk to every other location, so the model can reason about the
+scene globally (``is this a monsoon situation?''). For a set of location-vectors stacked as
+rows of $X$, with learned projections to queries $Q=XW_Q$, keys $K=XW_K$, values $V=XW_V$:
+\begin{equation}
+\operatorname{Attn}(X)=\softmax\!\left(\frac{QK^\top}{\sqrt{d}}\right)V,
+\qquad \softmax(s)_i=\frac{e^{s_i}}{\sum_j e^{s_j}}.
+\label{eq:attn}
+\end{equation}
+$QK^\top$ scores how relevant every location is to every other; $\softmax$ turns each row of
+scores into weights summing to $1$; the output is a weighted average of the values. We only
+apply it on the tiny $12\times12$ bottleneck grid, where it is cheap. Full mechanics are not
+needed below --- treat it as ``one global-context mixing step''.
+
+% ======================================================================
+\section{The reusable blocks}
+\label{sec:blocks}
+
+Everything in v22 is assembled from four named blocks built out of Section~\ref{sec:primitives}.
+
+\subsection{\texttt{ConvBlock}: the workhorse}
+Two convolutions with normalisation and activation --- the standard ``learn some spatial
+features'' unit:
+\begin{equation}
+\mathrm{CB}_{c_{\text{in}}\to c_{\text{out}}}(z)
+=\GELU\!\Big(\BN\big(\Conv^{3\times3}_2\,\big(\;\Dropout\big(\GELU(\BN(\Conv^{3\times3}_1(z)))\big)\;\big)\big)\Big).
+\label{eq:cb}
+\end{equation}
+It changes the channel count from $c_{\text{in}}$ to $c_{\text{out}}$ and keeps the grid size.
+
+\subsection{\texttt{head}: the tiny read-out}
+A minimal two-convolution stub that turns a feature map into a single output channel. Used by
+the placement and intensity modules:
+\begin{equation}
+\mathrm{head}(z)=\Conv^{1\times1}_{16\to1}\Big(\GELU\big(\Conv^{3\times3}_{c\to16}(z)\big)\Big)
+\ \in\ \R^{1\times96\times96}.
+\label{eq:head}
+\end{equation}
+A $1\times1$ convolution is just a per-pixel weighted sum across channels (no neighbours).
+
+\subsection{\texttt{MaxBlurPool} and \texttt{BottleneckAttention}}
+Already defined: Eq.~(\ref{sec:pool}) and Eq.~(\ref{eq:attn}). \code{BottleneckAttention}
+adds a learned ``position tag'' to each of the $144$ bottleneck cells (so attention knows
+which cell is which) and runs two attention blocks.
+
+\remember{From here on, every module is a short recipe made of \eqref{eq:cb}
+(\texttt{ConvBlock}), \eqref{eq:head} (\texttt{head}), \eqref{eq:conv}--\eqref{eq:dconv}
+(convolutions), and the activations \eqref{eq:sigmoid}--\eqref{eq:softplus}. If those read
+easily, the rest of the report is just bookkeeping.}
+
+% ======================================================================
+\section{The shared trunk (computed once)}
+\label{sec:trunk}
+
+Before the three modules, one ``U-Net'' trunk processes the input and produces a rich feature
+map $d$. It is called a U-Net because it goes \emph{down} (shrink the grid, widen the view)
+then \emph{up} (restore the grid), with shortcut links across. Let $c=32$.
+
+\paragraph{Encoder (down).}
+\begin{align}
+s_1 &= \mathrm{CB}_{31\to c}(x) &&\in \R^{\,32\times 96\times 96},\\
+s_2 &= \mathrm{CB}_{c\to 2c}\big(\Pool(s_1)\big) &&\in \R^{\,64\times 48\times 48},\\
+s_3 &= \mathrm{CB}_{2c\to 4c}\big(\Pool(s_2)\big) &&\in \R^{\,128\times 24\times 24},\\
+b   &= \mathrm{CB}_{4c\to 8c}\big(\Pool(s_3)\big) &&\in \R^{\,256\times 12\times 12}.
+\end{align}
+
+\paragraph{Bottleneck (global reasoning + ``which satellite'').}
+A learned vector for the source satellite (Himawari / GOES / Meteosat) is added as a
+per-channel bias, then one global attention pass:
+\begin{align}
+b &\leftarrow b + \mathrm{sat\_proj}\big(\mathrm{sat\_emb}(\text{sat\_id})\big),\\
+b &\leftarrow \mathrm{BottleneckAttention}(b) \in \R^{\,256\times 12\times 12}.
+\end{align}
+
+\paragraph{Decoder (up), with skip connections.}
+$\uparrow_2$ is a learned $2\times2$ ``transposed convolution'' that doubles the grid;
+$[\,\cdot\,;\cdot\,]$ stacks two feature maps along the channel axis (concatenation). Each
+level is fed back the matching encoder map $s_\ell$ so fine detail is not lost:
+\begin{align}
+d &= \mathrm{CB}_{8c\to 4c}\big(\,[\,\uparrow_2 b\,;\,s_3\,]\,\big) &&\in \R^{\,128\times 24\times 24},\\
+d &\leftarrow \mathrm{CB}_{4c\to 2c}\big(\,[\,\uparrow_2 d\,;\,s_2\,]\,\big) &&\in \R^{\,64\times 48\times 48},\\
+d &\leftarrow \mathrm{CB}_{2c\to c}\big(\,[\,\uparrow_2 d\,;\,s_1\,]\,\big) &&\in \R^{\,32\times 96\times 96}.
+\end{align}
+\plain{$s_1$ is the ``first look'' at the input, still at full $96\times96$ resolution.
+$d$ is the ``final understanding'' of the scene, also at full resolution but informed by the
+whole picture. Two of the three modules read $d$; the heavy branch deliberately reads $s_1$.
+Keep that distinction --- it is the answer to ``what does the heavy branch take as input?''.}
+
+% ======================================================================
+\section{Module 1 --- Placement (the ``where'' module)}
+\label{sec:placement}
+
+\paragraph{What it is for.} To decide, at every cell, the probability that it is raining at
+all. This is the ``is it raining?'' half of the Oya split. It says \emph{where}, not
+\emph{how much}.
+
+\paragraph{Input.} The shared decoder feature $d\in\R^{32\times96\times96}$.
+
+\paragraph{Architecture.} A single \code{head} \eqref{eq:head} followed by a sigmoid:
+\begin{align}
+\ell_{\text{det}} &= \mathrm{head}_{\text{det}}(d) \in \R^{1\times96\times96}
+&& \text{(a raw ``rain score'' per cell)},\\
+p_1 &= \sigma(\ell_{\text{det}}) \in (0,1)^{1\times96\times96}
+&& \text{(probability of rain, from \eqref{eq:sigmoid})}.
+\label{eq:p1}
+\end{align}
+That is the entire module: two convolutions and a squash. It shares the whole trunk with the
+intensity module and only branches off at this tiny head.
+
+\paragraph{Loss it uses (masked binary cross-entropy).}
+The target is the binary label ``was it actually raining here'', $\mathbb{1}[y>0.1]$.
+Binary cross-entropy (BCE) measures how surprised a probability is by the truth:
+\begin{equation}
+\BCE(\ell,\,t)= -\Big[t\,\ln\sigma(\ell) + (1-t)\ln\big(1-\sigma(\ell)\big)\Big].
+\label{eq:bce}
+\end{equation}
+If the truth is ``rain'' ($t=1$), only $-\ln\sigma(\ell)$ survives: predict $0.99$ and pay
+$0.01$; predict $0.01$ and pay $4.6$. Confident-and-wrong is punished hard. Averaged over the
+masked cells only:
+\begin{equation}
+\mathcal{L}_{\text{det}}
+=\frac{\sum_{ij} m_{ij}\,\BCE\big(\ell_{\text{det}},\,\mathbb{1}[y>0.1]\big)_{ij}}
+       {\sum_{ij} m_{ij}}.
+\label{eq:Ldet}
+\end{equation}
+\plain{This module is graded \emph{only} on getting the rain/no-rain question right. It is
+never asked how hard it rains. That single-mindedness is why the ``where'' problem gets
+solved cleanly.}
+
+% ======================================================================
+\section{Module 2 --- Intensity (the ``how much'' module)}
+\label{sec:intensity}
+
+\paragraph{What it is for.} To predict, \emph{assuming} it rains, how hard it rains --- in
+log space. This is the ``how much?'' half of the Oya split.
+
+\paragraph{Input.} The same shared decoder feature $d\in\R^{32\times96\times96}$.
+
+\paragraph{Architecture.} A single \code{head} \eqref{eq:head} followed by softplus, so the
+output is a non-negative amount in $\log1p$ (mm/h) space:
+\begin{equation}
+m = \softplus\big(\mathrm{head}_{\text{int}}(d)\big) \in \R_{\ge 0}^{\,1\times96\times96}.
+\label{eq:m}
+\end{equation}
+$m$ is the model's estimate of $\ln(1+\text{rain rate})$ conditional on rain. (It is later
+corrected by the heavy branch in Section~\ref{sec:fuse}; call the corrected version
+$m_{\text{int}}$ and the mm/h version $M=\expm1(m_{\text{int}})$.)
+
+\paragraph{Loss it uses (LDS-weighted log-MSE, wet pixels only).}
+Two ideas combine here.
+\emph{(i) Mean-squared error in log space.} Compare predicted and true log-rain and square
+the gap. \emph{(ii) Label Distribution Smoothing (LDS)} --- weight each pixel by
+$1/\hat\rho(y)$, where $\hat\rho(y)$ is how \emph{common} that rain rate is in the data, so
+rare heavy rates count much more than common drizzle. And it is computed on \emph{wet pixels
+only}: the intensity module never spends effort on dry cells.
+\begin{equation}
+\mathcal{L}_{\text{int}}
+=\frac{\displaystyle\sum_{ij} w^{\text{LDS}}_{ij}\, m_{ij}\, \mathbb{1}[y>0.1]\;\big(\log1p(M)-\log1p(y)\big)^2_{ij}}
+       {\displaystyle\sum_{ij} w^{\text{LDS}}_{ij}\, m_{ij}\, \mathbb{1}[y>0.1]},
+\qquad w^{\text{LDS}}_{ij}=\frac{1}{\hat\rho(y_{ij})}.
+\label{eq:Lint}
+\end{equation}
+(Here $m_{ij}$ inside the sum is the \emph{mask}, not to be confused with the intensity
+$m$; the notebook uses different variable names. The mask restricts to graded cells, the
+$\mathbb{1}[y>0.1]$ restricts to wet cells, and $w^{\text{LDS}}$ up-weights rare intensities.)
+How $\hat\rho$ and $w^{\text{LDS}}$ are actually built is Section~\ref{sec:lds}.
+
+% ======================================================================
+\section{Module 3 --- The heavy branch (the DPSformer expert)}
+\label{sec:heavy}
+
+\paragraph{What it is for.} A \emph{dedicated specialist for heavy rain}. The trunk, because
+it pools the grid down to $12\times12$, literally averages away the small intense cores that
+\emph{are} heavy rain. This branch fixes that by never pooling at all.
+
+\paragraph{Input --- this is the key question.}
+The heavy branch reads the \textbf{full-resolution stem feature}
+\[
+\boxed{\,s_1 \in \R^{\,32\times 96\times 96}\,}
+\]
+--- the output of the very first \code{ConvBlock}, \emph{before any pooling has happened}. It
+does \emph{not} read the raw input $x$, and it does \emph{not} read the pooled trunk. That is
+deliberate: $s_1$ is a lightly-processed, full-detail view, and keeping the branch on it
+guarantees no intense core is ever blurred out by downsampling.
+
+\paragraph{Architecture --- a stack of dilated convolutions at constant resolution.}
+Four blocks, each a dilated $3\times3$ convolution (Eq.~\ref{eq:dconv}) with dilations
+$1,2,4,8$, plus normalisation, activation, dropout. The grid stays $96\times96$ throughout:
+\begin{equation}
+h = \mathrm{Body}(s_1),\qquad
+\mathrm{Body}=\Big[\;\Dropout\big(\GELU(\BN(\Conv^{3\times3}_{\text{dil}=r}(\cdot)))\big)\;\Big]_{r\in\{1,2,4,8\}},
+\quad h\in\R^{32\times96\times96}.
+\label{eq:body}
+\end{equation}
+Then two $1\times1$ read-out heads --- one for ``is this heavy rain?'', one for a correction:
+\begin{align}
+\ell_{\text{hvy}} &= \Conv^{1\times1}_{32\to1}(h) &&\in\R^{1\times96\times96} && \text{(heavy-rain score)},\\
+\rho_{\text{res}} &= \Conv^{1\times1}_{32\to1}(h) &&\in\R^{1\times96\times96} && \text{(log-space correction, \emph{initialised to zero}).}
+\end{align}
+\plain{The dilations $1,2,4,8$ let the branch see a $17\times17$-wide context around each cell
+while never shrinking the picture --- ``wide eyes, full detail''. It outputs two things: a
+heavy/not-heavy opinion $\ell_{\text{hvy}}$, and a nudge $\rho_{\text{res}}$ it wants to add
+to the intensity. Starting $\rho_{\text{res}}$ at exactly zero means that at the very first
+training step the branch does nothing, and the model behaves as pure Oya. It can only
+\emph{earn} its corrections.}
+
+\paragraph{Losses it uses.} Two, both defined fully in Section~\ref{sec:losses}:
+the \emph{bin-restricted Dice loss} $\mathcal{L}_{\text{dice}}$ on $\sigma(\ell_{\text{hvy}})$
+(everything that is not heavy is treated as background), and the \emph{heavy-band residual
+L2} $\mathcal{L}_{\text{hres}}$, which gives $\rho_{\text{res}}$ a direct gradient on the
+heaviest pixels.
+
+% ======================================================================
+\section{Fusing the three modules into one rain field}
+\label{sec:fuse}
+
+Now we combine ``where'' ($p_1$), ``how much'' ($m$), and the heavy correction
+($\ell_{\text{hvy}},\rho_{\text{res}}$) into a single prediction.
+
+\paragraph{Step 1 --- gate the correction by heavy-ness and by a learned blend.}
+Let $g=\sigma(\ell_{\text{hvy}})$ be the branch's own heavy probability. A small ``blend''
+network looks at the trunk feature $d$ and the heavy score together and outputs a per-cell
+mixing weight $w\in(0,1)$ (this is the \emph{repair module}; it can be switched off, in which
+case $w=1$):
+\begin{equation}
+w = \sigma\!\Big(\Conv^{1\times1}_{c\to1}\big(\GELU(\Conv^{3\times3}_{c+1\to c}([\,d\,;\,\ell_{\text{hvy}}\,]))\big)\Big).
+\end{equation}
+The corrected intensity, in log space, adds the residual only where both the blend and the
+heavy gate agree:
+\begin{equation}
+m_{\text{int}} = m + (w\cdot g)\,\rho_{\text{res}}.
+\label{eq:mint}
+\end{equation}
+
+\paragraph{Step 2 --- go back to mm/h and multiply by ``where''.}
+\begin{equation}
+M=\expm1\big(\max(m_{\text{int}},0)\big),
+\qquad
+\hat y_{96} = p_1 \cdot M \ \in\ \R^{1\times96\times96}.
+\label{eq:prod}
+\end{equation}
+This is the \textbf{Oya product}: probability-of-rain times amount-if-it-rains. Where the
+placement module says ``dry'' ($p_1\approx0$), the product is near zero no matter what the
+intensity claims --- placement \emph{gates} intensity.
+
+\paragraph{Step 3 --- area-average down to the GPM grid.}
+GPM cells are physical area-means, so we average (not subsample) the $96\times96$ field down
+to $41\times41$:
+\begin{equation}
+\hat y = \AvgPool_{96\to41}(\hat y_{96}) \in \R^{1\times41\times41}.
+\end{equation}
+The detection score $\ell_{\text{det}}$ and the heavy score $\ell_{\text{hvy}}$ and the
+intensity $M$ are pooled the same way, so the losses can be computed on the $41\times41$ grid
+against $y$ and $m$.
+
+% ======================================================================
+\section{The loss functions, all of them}
+\label{sec:losses}
+
+The total loss is a weighted sum of five terms. We already met $\mathcal{L}_{\text{det}}$
+\eqref{eq:Ldet} and $\mathcal{L}_{\text{int}}$ \eqref{eq:Lint}. Here are the rest, from zero.
+
+\subsection{The anchor: tail-weighted log-MSE on the final field}
+This grades the \emph{final} prediction $\hat y$ against the truth in log space --- it is
+essentially the metric the leaderboard scores, kept so both experts stay honest about the
+real target. With optional tail weight $\omega=(1+\min(y,40))^{\beta}$ (currently $\beta=0$,
+so $\omega=1$, i.e.\ plain averaging):
+\begin{equation}
+\mathcal{L}_{\text{mse}}
+=\frac{\sum_{ij}\omega_{ij}\,m_{ij}\,\big(\log1p(\hat y)-\log1p(y)\big)^2_{ij}}
+       {\sum_{ij}\omega_{ij}\,m_{ij}}.
+\label{eq:Lmse}
+\end{equation}
+Raising $\beta$ above $0$ would make heavier pixels count more; the mechanism is in place but
+off in this configuration.
+
+\subsection{Label Distribution Smoothing: building \texorpdfstring{$w^{\text{LDS}}=1/\hat\rho(y)$}{the LDS weights}}
+\label{sec:lds}
+This is the recipe behind Eq.~\eqref{eq:Lint}, and it is worth its own section because it is
+the single cheapest tail-skill gain available.
+
+\begin{enumerate}[leftmargin=1.4em]
+\item \textbf{Collect wet rain rates.} From this fold's \emph{training} tiles only (no
+leakage), gather every pixel with $y>0.1$ mm/h into a long list.
+\item \textbf{Histogram in log space.} Cap at $40$ mm/h, take $\log1p$, and bin into $100$
+equal bins over $[0,\log1p(40)]$. Drizzle makes a huge bar; $40$ mm/h a sliver.
+\item \textbf{Smooth the histogram.} Convolve the bar heights with a Gaussian of width
+$\sigma=2$ bins. This ``smears'' each bar into a smooth curve $\hat\rho$, so that
+$39.8$ and $40.1$ mm/h --- the same kind of event --- get similar weights, and empty bins do
+not give infinite weight:
+\[
+\hat\rho(v)=\sum_{k} \text{(bin count near }v)\cdot K_{\text{Gauss}}(v-v_k,\sigma),\qquad
+\textstyle\sum \hat\rho = 1.
+\]
+\item \textbf{Invert.} $w = 1/\max(\hat\rho,10^{-6})$, then rescale so the average weight is
+about $1$. Common rates get small weights; rare heavy rates get large ones.
+\item \textbf{Look up per pixel.} At loss time, each pixel's rain rate is mapped to its bin
+and reads off $w^{\text{LDS}}$.
+\end{enumerate}
+\remember{LDS forces the model to care about heavy rain \emph{in proportion to how rare it
+is}, not how often it appears. In the Oya paper this one change lifted extreme-rain skill by
+$\sim$38\% for free. Because the loss is a \emph{weighted mean} (Eq.~\ref{eq:Lint}), the
+overall scale of the weights does not matter --- only their \emph{ratios} do.}
+
+\subsection{The Dice loss: an overlap score that ignores the dry background}
+\label{sec:dice}
+Cross-entropy on heavy rain is swamped by the vast correct-dry area. Dice sidesteps this by
+scoring only the \emph{overlap of the positive region}. First, three counts over the masked
+cells, computed \emph{softly} (using the probability $\sigma(\ell_{\text{hvy}})$ instead of a
+hard $0/1$ so it is differentiable):
+\[
+\text{TP}=\sum_{ij} m_{ij}\,\sigma(\ell_{\text{hvy}})\,t^{\text{h}},\quad
+\text{(overlap of predicted-heavy and truly-heavy)},\qquad
+t^{\text{h}}=\mathbb{1}[y>3].
+\]
+The Dice loss is one minus the overlap fraction (a $+1$ in top and bottom prevents division
+by zero):
+\begin{equation}
+\mathcal{L}_{\text{dice}}
+= 1-\frac{2\sum_{ij} m_{ij}\,\sigma(\ell_{\text{hvy}})\,t^{\text{h}}_{ij} + 1}
+        {\sum_{ij} m_{ij}\,\sigma(\ell_{\text{hvy}})_{ij} + \sum_{ij} m_{ij}\,t^{\text{h}}_{ij} + 1}.
+\label{eq:Ldice}
+\end{equation}
+\plain{The heavy target is $t^{\text{h}}=\mathbb{1}[y>3]$: \emph{everything below $3$ mm/h is
+merged into ``background'' and made invisible to this loss}. That single choice turns an
+ordinary overlap score into a heavy-rain \emph{expert's} objective, with no router needed.
+The threshold is $3$, slightly below the ``true heavy'' cut of $5$, on purpose --- so the
+expert also sees ``high'' examples and is not trained in a too-narrow bubble.}
+
+\subsection{The heavy-band residual L2: a direct gradient for the correction}
+So the correction $\rho_{\text{res}}$ has something to learn from, we add a log-MSE computed
+\emph{only} on the truly heavy cells ($y>5$), on the final fused prediction:
+\begin{equation}
+\mathcal{L}_{\text{hres}}
+=\frac{\sum_{ij} m_{ij}\,\mathbb{1}[y>5]\,\big(\log1p(\hat y)-\log1p(y)\big)^2_{ij}}
+       {\sum_{ij} m_{ij}\,\mathbb{1}[y>5]}.
+\label{eq:Lhres}
+\end{equation}
+
+\subsection{The total loss}
+\begin{equation}
+\boxed{\;
+\mathcal{L}
+= \mathcal{L}_{\text{mse}}
++ 0.3\,\mathcal{L}_{\text{det}}
++ 1.0\,\mathcal{L}_{\text{int}}
++ 0.5\,\mathcal{L}_{\text{dice}}
++ 0.3\,\mathcal{L}_{\text{hres}}
+\;}
+\label{eq:total}
+\end{equation}
+The weights $(0.3,1.0,0.5,0.3)$ are the config knobs \code{w\_det, w\_int, w\_dice,
+w\_heavy\_res}. (v21's neighbourhood/spectral extra terms exist in the code but are switched
+off in v22, to isolate the two new ideas.)
+
+% ======================================================================
+\section{Which loss trains which module (the gradient map)}
+\label{sec:gradmap}
+
+Because every operation is differentiable, minimising Eq.~\eqref{eq:total} sends a correction
+signal (``gradient'') backwards into exactly the parameters that influenced each term.
+
+\begin{center}
+\renewcommand{\arraystretch}{1.25}
+\begin{tabular}{@{}p{3.2cm}p{5.1cm}p{6.6cm}@{}}
+\toprule
+\textbf{Loss term} & \textbf{Directly grades} & \textbf{Trains (via back-prop)}\\
+\midrule
+$\mathcal{L}_{\text{det}}$ \eqref{eq:Ldet} & placement logit $\ell_{\text{det}}$ &
+placement head + shared trunk\\
+$\mathcal{L}_{\text{int}}$ \eqref{eq:Lint} & fused intensity $M$ (wet, LDS-weighted) &
+intensity head + heavy residual + shared trunk\\
+$\mathcal{L}_{\text{dice}}$ \eqref{eq:Ldice} & heavy score $\ell_{\text{hvy}}$ (bin $>3$) &
+heavy branch body + seg head\\
+$\mathcal{L}_{\text{hres}}$ \eqref{eq:Lhres} & final $\hat y$ on cells $y>5$ &
+heavy residual + intensity + placement + trunk\\
+$\mathcal{L}_{\text{mse}}$ \eqref{eq:Lmse} & final $\hat y$ everywhere (masked) &
+\emph{all} of the above (keeps them calibrated to the metric)\\
+\bottomrule
+\end{tabular}
+\end{center}
+\plain{Read the middle row: the intensity loss reaches \emph{both} the intensity head and the
+heavy residual, because the fused $M$ depends on both (Eq.~\ref{eq:mint}). And the anchor
+$\mathcal{L}_{\text{mse}}$ touches everything, which is what stops the two specialists from
+drifting away from the number we are actually scored on.}
+
+% ======================================================================
+\section{End-to-end shape trace (one glance)}
+\label{sec:trace}
+
+\begin{center}
+\renewcommand{\arraystretch}{1.2}
+\begin{tabular}{@{}llp{7.4cm}@{}}
+\toprule
+\textbf{Symbol} & \textbf{Shape} & \textbf{Meaning}\\
+\midrule
+$x$                 & $31\times96\times96$  & input: 10 channels $\times$ 3 frames + 1 diff\\
+$s_1$               & $32\times96\times96$  & first full-res feature (\textbf{heavy branch reads this})\\
+$s_2,s_3$           & $64\times48^2,\,128\times24^2$ & encoder features (pooled)\\
+$b$                 & $256\times12\times12$ & bottleneck + satellite bias + attention\\
+$d$                 & $32\times96\times96$  & final full-res trunk feature (placement + intensity read this)\\
+$\ell_{\text{det}},p_1$ & $1\times96\times96$ & placement: rain score, then $P(\text{rain})$\\
+$m$                 & $1\times96\times96$   & intensity: $\log1p$ rain, conditional on rain\\
+$\ell_{\text{hvy}},\rho_{\text{res}}$ & $1\times96\times96$ & heavy branch: heavy score + log-space correction\\
+$m_{\text{int}},M$  & $1\times96\times96$   & corrected intensity (log space; then mm/h)\\
+$\hat y_{96}=p_1M$  & $1\times96\times96$   & fused rain field at full resolution\\
+$\hat y$            & $1\times41\times41$   & area-pooled to the GPM grid --- the output\\
+\bottomrule
+\end{tabular}
+\end{center}
+
+% ======================================================================
+\section{Honest note: how faithfully this follows Oya and DPSformer}
+\label{sec:caveat}
+
+You said we ``followed the two-block architecture of the Oya paper.'' We followed it
+\emph{in part}, and it is worth being precise, because this is the most likely thing to
+change next.
+
+\begin{itemize}[leftmargin=1.4em]
+\item \textbf{Oya's real design} uses \emph{two completely separate U-Nets}: one network
+$f_1$ for detection and a second, independent network $f_2$ for intensity, each with its own
+parameters, multiplied at the end.
+\item \textbf{v22's design} uses \emph{one} shared U-Net trunk (Section~\ref{sec:trunk}); the
+placement and intensity modules are just the two small \code{head}s
+(Sections~\ref{sec:placement}--\ref{sec:intensity}) branching off the same feature $d$. So
+they are \emph{two heads on one body}, not two bodies. The product $p_1\cdot M$ is faithful to
+Oya; the ``two independent networks'' part is not.
+\item \textbf{The genuinely separate pathway} in v22 is the heavy branch
+(Section~\ref{sec:heavy}), which is the DPSformer contribution: it has its own body, reads the
+full-resolution $s_1$, never pools, and is trained by a heavy-only Dice loss.
+\end{itemize}
+\remember{If a fix you want is ``make it a true Oya two-tower'' --- a full second U-Net for
+intensity that shares no weights with detection --- that is a real architectural change (more
+parameters, more compute), not a tweak. The current v22 is: \emph{shared trunk, split heads
+(Oya product) $+$ one independent full-resolution heavy expert (DPSformer)}. Everything above
+describes exactly what is in \code{v22\_oya\_dps.ipynb} today.}
+
+\end{document}

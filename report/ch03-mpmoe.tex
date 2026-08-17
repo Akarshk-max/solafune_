@@ -1,0 +1,84 @@
+\documentclass[main.tex]{subfiles}
+\begin{document}
+
+\chapter{MP-MoE: Matrix-Profile-Guided Mixture of Experts}\label{ch:mpmoe}
+
+\noindent\textbf{Paper:} \emph{MP-MoE: Matrix Profile-Guided Mixture of Experts for Precipitation Forecasting}, arXiv:2603.25046. \url{https://arxiv.org/pdf/2603.25046}
+
+\section{Problem and motivation}
+Post-processing NWP rainfall with point-wise losses (MSE/MAE) suffers the \emph{double
+penalty}: a forecast with the right storm shape but a small time shift is punished twice,
+so models learn to ``peak-shave'' --- suppress extremes to reduce variance. MP-MoE keeps an
+MoE over NWP ensemble members but replaces part of the objective with a \emph{structural}
+similarity (Matrix Profile) that tolerates small time lags.
+
+\section{Input data}
+Two Vietnamese basins (Ban Nhung: mountainous, 0--2400\,m; Song Chay: $>2000$\,mm/yr,
+convective). Gating features: large-scale GFS variables (humidity, winds). Experts: NWP
+members (WRF variants, COMS, GFS, ICON). Ground truth: rain gauges. Z-score normalization.
+Chronological 7:3 split. Subsequence length $m=3$\,h; max temporal shift $\Delta=3$\,h.
+
+\section{Architecture}
+\textbf{Gate} (4-layer MLP + softmax) over $K$ NWP experts:
+\begin{equation}
+p_{k,t}=\frac{\exp(G_k(X_t))}{\sum_{j=1}^{K}\exp(G_j(X_t))},\qquad
+\hat Y_t=\sum_{k=1}^{K}p_{k,t}\,E_{k,t}.
+\end{equation}
+\textbf{Matrix-Profile distance} between an expert's recent 3-h trajectory
+$\mathbf w^{E}_{k,t}=[e_{k,t-m+1},\dots,e_{k,t}]$ and ground-truth windows within
+$\pm\Delta$:
+\begin{equation}
+D_{\min}(\mathbf E_k,\mathbf Y)=\min_{\tau\in[t-\Delta,\,t+\Delta]}
+\big\lVert \mathbf w^{E}_{k,t}-\mathbf w^{Y}_{\tau}\big\rVert_2 .
+\end{equation}
+Because experts and observations are fixed inputs, $D_{\min}$ is a \emph{static penalty
+coefficient} --- no differentiation through the discrete $\min$ is needed. Deliberately
+\emph{unnormalized} Euclidean (not z-normalized MP) so volume errors still count.
+\begin{plainwords}
+Each weather model is judged not on ``were you right at exactly 3\,pm?'' but on ``does your
+last three hours match \emph{any} three-hour stretch of reality within $\pm3$\,h?'' The gate
+then learns to trust models that get the shape right, even if slightly early or late.
+\end{plainwords}
+
+\begin{figure}[h]\centering
+\begin{tikzpicture}[node distance=5mm and 9mm]
+\node[data] (gfs) {GFS large-scale\\features $X_t$};
+\node[gate, right=of gfs] (g) {softmax\\gate $p_{k,t}$};
+\node[expert, above right=6mm and 10mm of g] (e1) {WRF variants};
+\node[expert, right=10mm of g] (e2) {GFS / ICON};
+\node[expert, below right=6mm and 10mm of g] (e3) {COMS};
+\node[block, right=30mm of g] (mix) {$\sum_k p_k E_k$};
+\node[data, right=of mix] (out) {$\hat Y_t$};
+\node[loss, below=8mm of mix] (l) {$(1{-}\lambda)$MSE $+\ \lambda\sum_k p_k D_{\min}$};
+\draw[arr] (gfs)--(g);
+\draw[arr] (e1)--(mix); \draw[arr] (e2)--(mix); \draw[arr] (e3)--(mix);
+\draw[arr] (g)--(mix); \draw[arr] (mix)--(out);
+\draw[arr,dashed] (out)--(l);
+\end{tikzpicture}
+\caption{MP-MoE: gate over fixed NWP experts; the MP term rewards structural match within $\pm\Delta$.}
+\end{figure}
+
+\section{Loss}
+\begin{align}
+\mathcal L_{\text{total}}&=(1-\lambda)\,\mathcal L_{\text{MSE}}+\lambda\,\mathcal L_{\text{MP}},\qquad \lambda=0.6\ \text{optimal},\\
+\mathcal L_{\text{MSE}}&=\tfrac1N\sum_i (Y_i-\hat Y_i)^2,\qquad
+\mathcal L_{\text{MP}}=\tfrac1N\sum_t\sum_k P_{k,t}\,D_{\min}(\mathbf E^{(t)}_k,\mathbf Y^{(t)}).
+\end{align}
+
+\section{Metrics and results}
+MAE (1\,h and 12/24/48\,h accumulations), DTW, CSI-M (mean CSI over 1/3/5\,mm).
+Ban Nhung: MAE$_{1h}$ 0.357 vs.\ 0.440 best baseline; CSI-M 0.216 vs.\ 0.121 best NWP
+member ($18\times$ over learning baselines). Ablation: dropping MSE hurts volume (DTW
+$+32\%$ on Song Chay); dropping MP hurts alignment. Low $\lambda$ reproduces peak-shaving
+(CSI-M $\approx0.06$).
+
+\begin{lesson}
+Two transferable ideas: (a) a gate can select among \emph{fixed, pre-existing predictors}
+--- in our world, among frozen model variants (v9a, v12, v14 heads) --- with only the tiny
+gate trained; (b) an explicitly tolerance-to-misalignment term in the loss counters
+peak-shaving. Given our finding that motion is sub-pixel, a \emph{spatial} $\pm1$-pixel
+min-distance analog is more relevant than a temporal one, and like MP it can be a static
+per-sample weight, adding no differentiability burden.
+\end{lesson}
+
+\end{document}

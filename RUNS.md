@@ -1,0 +1,39 @@
+# Run Log — flashfloods
+
+One row per run. Fill in CV/LB after each submission. Use the Notes column for the
+one-line takeaway (what changed, and did it transfer?).
+
+| Date | Run | What changed | CV | LB | Result / takeaway |
+|------|-----|--------------|----|----|-------------------|
+| | v4 (v4_cv) | ConvLSTM baseline CV | | | |
+| | v5 (v5_flow) | Optical flow | | | |
+| | v6 (v6_flow_stats) | Flow stats | | | |
+| | v7 (v7_loss) | Loss change | | | |
+| | v8 (v8_beta_sched) | Beta schedule | | | |
+| | v10 (v10_siamese) | Siamese | | | Won CV, lost LB — transfer gap |
+| | v11 (v11_nbhloss) | Neighborhood loss | | | |
+| | v12 (v12_mixture) | Mixture heads | | | |
+| | v13 (v13_cascade) | Cascade | | | |
+| | v14 (v14_visible) | Visible channels | | | |
+| | v15a (v15a_whereA) | Where-head A | | | |
+| | v16 (v16_facl_swin) | FACL + Swin bottleneck | | | |
+| | v17 (v17_modelB) | Model B | | | |
+| | v18 (v18_modelB_cascade) | Model B cascade | | | |
+| 2026-07-18 | ea01-blend (ea01_decomposition) | 0.5*v12_f0 + 0.5*cascade_f0(gate cut p1<0.2); no training | 0.2915 | 0.6737 | Beat 5-fold v12 LB 0.6787. First CV win that transferred; mechanism = pixel-noise cancellation |
+| 2026-07-19 | v12-5fold resubmit | 5-fold v12 log-space ensemble (as submitted) | | 0.6744 | Improves on earlier 5-fold LB 0.6787; still behind ea01-blend 0.6737 |
+| 2026-07-19 | v20-texture | v12 arch + texture channels (txt_std/txt_grad/core_prox) | | 0.6772 | WORSE than 5-fold v12 (0.6744) by 0.0028 — texture channels did not transfer; do not promote |
+| 2026-07-19 | v22 (v22_oya_dps) | Oya split (detection×intensity, wet-only intensity + LDS 1/rho(y)) + DPSformer full-res heavy branch (bin-restricted Dice, gated log-space residual, seam blend) | | | Built from v21; not yet run. Ablate use_fusion_blend / use_heavy_branch / use_lds independently |
+| 2026-07-20 | v23 (v23_two_tower) run 1 | Oya two-tower, 144→72→36, robust norm, log-MSE + ω·sorted-tail MSE (linear) | CRASH | | **Died ep8: non-finite loss.** M=expm1(softplus) unbounded + plain MSE tail in linear space ⇒ grad ∝ e^m (267× main at M=20, 9000× at M=148); expm1 overflows fp16 at m>11.09. gnorm 710 vs v20's 5.1. Also placement over-forecast (prec 0.21, bias 4.57) from bce_wpos=2.0 |
+| 2026-07-20 | v23 run 2 (patched) | + soft cap m←CAP·tanh(m/CAP) (M≤80), Huber tail in fp32, ω 0.05→0.5, bce_wpos=1.0 | | | Not yet run. Res audit: goes 141², himawari 81², meteosat 144², target 41² |
+| 2026-07-21 | v24 run 1 (notebook49f717defe (4)) | Frozen v23 base + heavy corrector (dilated, no pool) + single-head placement residual (y>0.1); router p75, cov_prob 0.01, w_reg 0.01 | 0.3266 | | **HURTS every epoch** (base 0.3049, best=ep1, early stop ep7). Δm learned as a near-constant **×2 global gain** (band ratios 1.80/2.03/2.31/2.33/2.29; `reg`=0.506 ⇒ RMS Δm 0.71 ⇒ e^0.71=2.04) — no spatial structure, a 2M-param bias unit. `anchor` (log-MSE) improved while linear tile RMSE worsened ⇒ objective/metric sign mismatch. All damage from 9.8% routed tiles ⇒ ~+0.22 RMSE each. Band table hides 92% of px (y≤0.1). Diagnose with `v24_diagnosis.ipynb` |
+| 2026-07-24 | v25 (v25_dpsformer) | **Two-tower rebuild, no router.** Placement = v23 Tower (p1); intensity = DPSformer (backbone 72/36/18/9 + spatial branch fixed 72 fed by backbone at every scale + channel-attn/similarity-resample fusion). Continuous softplus scalar heads (NOT bins), main + heavy-masked aux. Two losses: weighted BCE (placement) + log-RMSE (intensity, main + y>5 aux, blend α=0.4). 17.6M params (5.1M place + 12.5M intens). Spec in `dpsformer_architecture.tex`. | | | **Run 1 FAILED: diverged** (all losses rose ep1→6 except spatial aux; placement trained from scratch never gated ⇒ M flooded, pred ~2-4 everywhere, tile RMSE 0.94→1.57). Root cause = broken gate, not arch. Fix: warm_start_place=True (verified loads v23 place byte-exact, 210 tensors 0 mismatch) + freeze + LR warmup. **Fix not yet run.** |
+| 2026-07-24 | v26 (v26_token_corrector) | **Frozen v23 + no-downsample token transformer + gated replacement.** Transformer reads [v23_M ⊕ 31 feat]=32ch @144 (worked at 96), token-mixes so heavy px exchange info. Hard category gate: replace only cat3/4 px (v23_pred>0.2) with transformer output, cat1/2 keep v23; tile routed off if <120 cat3/4 px @144. Conclusion head (conv) smooths seam → M_final → ×p1 → pool41. Single log-RMSE. 1.96M trainable (v23 frozen). | | | Built + CPU-smoke-tested (fwd/loss/bwd, validation, **dry-tile gate=0 confirmed**). **Not yet run.** Alternative to the v25 warm-start fix. Later: soft gate (gate_hi=0.9/gate_lo=0.1), cat_thr→2.0, tile_min→20, optional FACL added. |
+| 2026-07-24 | v26-on-v12 (v26_corrector_on_v12) | **Same v26 corrector re-based from v23 onto frozen v12** (mixture head, OOF 0.2946 > v23 0.3049). Pipeline = v12's (rankgauss, img 96, in_ch 31). v12 has no M/p1 split → treated as a **rain field**: R0=expm1(pred_log) is channel-0 + categorization signal, base_p1=1 (placement baked in). Added `forward_native` to UNetV4 for pre-pool 96-grid output. Soft gate 0.9/0.1, cat_thr 2.0, tile_min 20, optional FACL. Corrector 1.96M trainable (v12's 3.05M frozen). | | | Built + CPU-smoke-tested end-to-end (base+corrector @96, fwd/loss/bwd, base grad=0, dry-tile gate=0). **Not yet run.** Needs v12_f0_best.pth attached. |
+
+<!-- Template for new rows:
+| YYYY-MM-DD | vNN (notebook) | what changed | 0.0000 | 0.0000 | takeaway |
+-->
+| 2026-07-24 | v20+v12 ensemble (v20_v12_ensemble) | Log-space average of frozen v20-optical (OOF 0.2924, 37ch) + v12 (0.2946, 31ch). Dual pipeline in one kernel via set_features() rebuilding the channel registry (verified 31<->37). Sweeps blend weight; band table for 50/50. Optional ensemble submission. | | | Built + verified (set_features round-trip, syntax). **Not yet run.** Cousins (same arch, +2 ch) -> expect modest variance-reduction gain. Needs v12 + v20-optical ckpts attached. |
+| 2026-07-24 | v26-on-v20 (v26_corrector_on_v20) | Same v26 corrector (soft gate + output gate + linear MSE + FACL) re-based onto frozen v20-optical (37ch). Pipeline = v20 (feat=optical, rankgauss, 96). Output gate pins non-heavy to v20 exactly. Corrector ~2M, v20 frozen (3.05M). | | | Built + CPU-smoke-tested (38-ch stack, non-heavy=base exact, linear loss, base grad=0). **Not yet run.** WARNING: v20 under-predicts heavy identically to v12 (5-20: 1.84 vs 7.79), so the cat_thr gate will select false alarms / miss under-called heavy -- expect the same +delta HURTS as v26-on-v12 unless the gate is changed. |
+| 2026-07-24 | v27 heavy router (v27_heavy_router) | **Dedicated heavy-rain detector** to replace the corrector's broken R0>cat_thr gate (precision 0.23). UNetV4 trunk (proven, 0.97 heavy-tile recall) + two heads: **route** (tile P(>=10 heavy cells), BCE) + **location** (41x41 P(y>5), weighted-BCE + FSS). Raw v20 features (37ch), no base -- finds heavy the base missed. 3.05M params. Selects on freq-matched location CSI. | | | Built + CPU-smoke-tested (fwd/loss/bwd, route+location metrics). **Not yet run.** Watch **location precision_fm** -- must beat 0.23. Output = the high-precision gate for the corrector (loc>thr per pixel, route>0.5 per tile). |
+| 2026-07-24 | v28 heavy router TF (v28_heavy_router_tf) | **Transformer heavy detector** (concretized design). 37ch v20-optical @**144** -> patch-embed 144->72 -> 4 DPSformer blocks (EffAttn r=4 + Mix-FFN) @72, + UNet side-path (144->72->36 + bottleneck attn) injecting global context -> 3x3 CNN -> two heads (location 41x41 P(y>5); route P(>=10 heavy cells)). Loss = wBCE+Tversky(a=.7,b=.3) location + wBCE route. LR warmup+cosine + **1 warm restart**. DropPath 0.1. 1.35M params (dim=64, small). | | | Built + CPU-smoke-tested (144 input, 5184 tokens=72x72, fwd/loss/bwd, route+loc metrics). **Not yet run.** Transformer version of v27; watch loc_prec_fm vs 0.23. dim=64 is small -- bump if underfits. |

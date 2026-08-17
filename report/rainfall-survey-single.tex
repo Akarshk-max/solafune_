@@ -1,0 +1,1169 @@
+\documentclass[11pt,a4paper,openany]{book}
+\usepackage[margin=2.5cm]{geometry}
+\usepackage{amsmath,amssymb,amsfonts,mathtools}
+\usepackage{booktabs,longtable,array,multirow}
+\usepackage{graphicx,xcolor}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,fit,shapes.geometric,calc,backgrounds}
+\usepackage{enumitem}
+\usepackage{tcolorbox}
+\usepackage{caption}
+\usepackage[colorlinks=true,linkcolor=blue!60!black,urlcolor=blue!60!black]{hyperref}
+
+% ---------- Styles for pipeline diagrams ----------
+\tikzset{
+  data/.style={draw, rounded corners=2pt, fill=blue!8, minimum height=8mm, align=center, font=\small},
+  block/.style={draw, rounded corners=2pt, fill=orange!12, minimum height=8mm, align=center, font=\small},
+  expert/.style={draw, rounded corners=2pt, fill=green!12, minimum height=8mm, align=center, font=\small},
+  gate/.style={draw, diamond, aspect=2.2, fill=red!12, align=center, font=\small, inner sep=1pt},
+  loss/.style={draw, rounded corners=2pt, fill=purple!12, minimum height=8mm, align=center, font=\small},
+  arr/.style={-{Stealth[length=2.5mm]}, thick},
+}
+
+\newtcolorbox{plainwords}{colback=yellow!6,colframe=yellow!50!black,title=In simple words,fonttitle=\bfseries}
+\newtcolorbox{lesson}{colback=green!6,colframe=green!40!black,title=Lesson for our problem (IR $\to$ GPM rainfall),fonttitle=\bfseries}
+
+\title{\Huge Divide-and-Conquer Architectures for Rainfall Prediction\\[1ex]
+\Large A Detailed Survey of Pipelines: Mixture-of-Experts, Intensity-Binned Experts,\\ Two-Stage Cascades, and Long-Tail Corrections}
+\author{Compiled for the FlashFloods project}
+\date{July 2026}
+
+\begin{document}
+\maketitle
+\tableofcontents
+
+%% ==========================================================================
+%%  ch00-taxonomy
+%% ==========================================================================
+\chapter{Introduction and Taxonomy}\label{ch:intro}
+
+\section{Why this report exists}
+Our task: predict GPM rainfall from geostationary IR imagery, where heavy rain is rare,
+the evaluation climate is disjoint from training (transfer risk is the binding constraint),
+and we are considering a set of \emph{intensity-binned experts} --- a mid-level, high-level,
+and very-high-level expert that each correct the base model's predictions in their own
+rainfall regime. Before designing that, this report dissects, paper by paper, every published
+pipeline we found that \emph{divides the rainfall prediction task} --- by intensity, by
+frequency band, by modality, by stage, or by sample weight --- and hands the pieces to
+specialized sub-models.
+
+\section{The five families}
+Every paper in this report is an instance of one of five ways to split the task:
+
+\begin{description}[leftmargin=1.6em]
+\item[F1. Learned-gate MoE, intensity-aware.] A router network chooses experts per token/pixel;
+  the number or identity of experts depends on local rainfall intensity.
+  \emph{PA-Net} (Ch.~\ref{ch:panet}) is the canonical example: heavy-rain tokens get more experts.
+\item[F2. Learned-gate MoE, modality/regime-aware.] Experts specialize by data source or
+  weather regime, not intensity. \emph{KG-AMoE} (Ch.~\ref{ch:kgmoe}), \emph{MP-MoE}
+  (Ch.~\ref{ch:mpmoe}), \emph{Spatial MoE} (Ch.~\ref{ch:briefs}).
+\item[F3. Hard-wired branch/stage decomposition.] No learned gate; the split is architectural.
+  A dedicated high-resolution branch for heavy rain (\emph{DPSformer}, Ch.~\ref{ch:dpsformer}),
+  a detection stage gating a regression stage (\emph{Oya}, Ch.~\ref{ch:oya}; \emph{Huayu}),
+  a coarse deterministic stage plus a fine generative stage (\emph{VMU-Diff},
+  \emph{RectiCast}, Ch.~\ref{ch:recticast}), or a frequency-band split
+  (\emph{WADEPre}, Ch.~\ref{ch:wadepre}).
+\item[F4. Loss-level division.] One network, but the \emph{loss} allocates capacity across
+  the intensity distribution: information-content weights (\emph{Leadsee-Precip},
+  Ch.~\ref{ch:leadsee}), label-density weights (\emph{Oya}'s LDS), logit adjustment and
+  balanced-logit noise (\emph{DPSformer}).
+\item[F5. Training-schedule division.] The same network visits the distribution in phases:
+  meta-learned reweighting then extreme-only fine-tuning (\emph{ReFine}, Ch.~\ref{ch:refine});
+  intensity-aware curricula (\emph{PA-Net}, \emph{WADEPre}).
+\end{description}
+
+\begin{table}[h]\centering\small
+\begin{tabular}{@{}llll@{}}
+\toprule
+Paper & Family & Split axis & Gate type \\
+\midrule
+PA-Net & F1 & rainfall intensity (3 tiers) & learned router + hard intensity budget \\
+KG-AMoE & F2 & physical variable groups & learned soft router over 16 experts \\
+MP-MoE & F2 & NWP model regime & learned softmax gate over NWP members \\
+Spatial MoE & F2 & spatial location & learned sparse spatial gate \\
+DPSformer & F3 & resolution (heavy-rain branch) & none (parallel branches, fused) \\
+Oya / Huayu & F3 & rain / no-rain & stage-1 classifier gates stage-2 \\
+WADEPre & F3 & wavelet frequency band & none (DWT split, refiner fuses) \\
+VMU-Diff & F3 & coarse mean / fine residual & none (sequential stages) \\
+RectiCast & F3 & mean-shift / stochasticity & none (rectifier then generator) \\
+Leadsee-Precip & F4 & 92 intensity bins (loss only) & none \\
+ReFine & F5 & extreme vs.\ normal samples & none (phases) \\
+\bottomrule
+\end{tabular}
+\caption{Taxonomy of task-division strategies across the surveyed papers.}
+\end{table}
+
+\section{How to read each chapter}
+Each paper chapter follows the same template so pipelines can be compared column-by-column:
+(1) problem they solve; (2) inputs --- sensors, channels, resolution, ground truth;
+(3) the full architecture with every published equation, each followed by a plain-words
+explanation; (4) loss functions; (5) metrics and rainfall thresholds; (6) results and
+ablations; (7) a boxed \emph{lesson} translating the design to our IR$\to$GPM setting.
+A TikZ diagram of the complete pipeline appears in every chapter.
+
+%% ==========================================================================
+%%  ch01-panet
+%% ==========================================================================
+\chapter{PA-Net: Precipitation-Adaptive Mixture-of-Experts}\label{ch:panet}
+
+\noindent\textbf{Paper:} \emph{PA-Net: Precipitation-Adaptive Mixture-of-Experts for Long-Tail Rainfall Nowcasting}, arXiv:2603.13818 (2026). \url{https://arxiv.org/abs/2603.13818}
+
+\section{Problem and motivation}
+Two bottlenecks: (i) million-scale spatiotemporal tokens from multivariate atmospheric
+fields exceed practical Transformer capacity; (ii) extreme long-tail imbalance --- more than
+80\% of grid cells record negligible rain while heavy-to-torrential events are $<0.1\%$ of
+observations. Uniform-capacity models allocate representation in proportion to sample
+\emph{frequency}; PA-Net inverts this and ties the computational budget to rainfall
+\emph{intensity}.
+
+\section{Input data and channels}
+\begin{itemize}[nosep]
+\item ERA5, 2016--2018 train / 2019 val / 2020 test; regional crop $221\times281$ cells
+  (140$^\circ$E--70$^\circ$W, 0--55$^\circ$N), native $0.25^\circ$; also WeatherBench.
+\item 12-hourly variables: accumulated precipitation (target), relative humidity, air
+  temperature, $u$-wind, $v$-wind, each at 500/850/1000\,hPa.
+\item Lead time up to 6\,h, evaluated hourly; look-back of $s$ snapshots.
+\item Intensity categories (ERA5 frequency): rainless $[0,0.1)$ 80.76\%, light $[0.1,4)$
+  18.22\%, moderate $[4,13)$ 0.96\%, heavy $[13,25)$ 0.06\%, rainstorm $[25,\infty)$ 0.006\%.
+\end{itemize}
+
+\section{Architecture}
+\subsection{Task formulation}
+\begin{equation}
+\hat{\mathbf R}_{t+1},\dots,\hat{\mathbf R}_{t+j}
+= \mathcal F\!\left(\mathbf M_{t-s+1},\dots,\mathbf M_{t},\;
+\mathbf R^{\text{prior}}_{t+1},\dots,\mathbf R^{\text{prior}}_{t+j},\;\boldsymbol\Omega\right),
+\end{equation}
+where $\mathbf M_t\in\mathbb R^{h\times w\times l}$ is the atmospheric state and
+$\boldsymbol\Omega$ encodes per-token expert allocation derived from intensity.
+\begin{plainwords}
+The model sees the last few weather maps plus a rough guess of how rainy each future frame
+will be, and a per-pixel plan ($\Omega$) of how much compute to spend where.
+\end{plainwords}
+
+\subsection{Tokenization and solar-geometric encoding}
+Patch embedding $\mathbf Z^p_t=\mathcal T(\mathbf M_t)\in\mathbb R^{h/p\times w/p\times d}$
+(linear projection + positional embedding). A solar elevation scalar is added per grid point:
+\begin{equation}
+\alpha_t=\arccos\big(\sin\Phi\sin\delta+\cos\Phi\cos\delta\cos\omega_t\big),
+\end{equation}
+with latitude $\Phi$, solar declination $\delta$, hour angle $\omega_t$.
+\begin{plainwords}
+One number --- the sun's height in the sky --- jointly encodes where on Earth the pixel is
+and what time it is, because solar heating drives convection.
+\end{plainwords}
+
+\subsection{Dual-Axis Compressed Latent Attention (DACLA)}
+Spatial attention on convolutionally downsampled maps, then upsampled:
+\begin{align}
+\tilde X_s^{\downarrow}&=\mathrm{SConv}_{2D}(\tilde X_s)\in\mathbb R^{(B\cdot T)\times H_c\times W_c\times D},\\
+A_s&=\mathrm{LatentAttn}_s(Q_s,K_s,V_s),\qquad
+A_s^{\uparrow}=\mathrm{Upsample}_{\text{bilinear}}(A_s,(H,W)).
+\end{align}
+Temporal attention analogously with a 1-D causal conv $\mathrm{TConv}_{1D}$ compressing $T\to T_c$
+and linear upsampling back to $T$.
+\begin{plainwords}
+Full attention over every pixel and frame is too expensive, so PA-Net shrinks the maps
+first, attends in the small space, then stretches the result back --- once along space, once
+along time.
+\end{plainwords}
+
+\subsection{PA-MoE: the intensity-routed expert layer (core idea)}
+\textbf{Step 0 --- expert budget from intensity.} Two thresholds
+$\lambda_{\text{wk}}<\lambda_{\text{str}}$ (from the empirical CDF, e.g.\ 75th/95th
+percentiles) set the per-token expert count:
+\begin{equation}
+k_{\text{token}}=
+\begin{cases}
+k_{\max} & r\ge\lambda_{\text{str}},\\
+k_{\text{med}} & \lambda_{\text{wk}}\le r<\lambda_{\text{str}},\\
+k_{\min} & r<\lambda_{\text{wk}},
+\end{cases}
+\qquad k_{\max}>k_{\text{med}}>k_{\min}\ge1 .
+\end{equation}
+\textbf{Step 1 --- router affinities.}
+$\;\boldsymbol\pi_j=\mathrm{Softmax}(W_r x_j+b_r)\in\mathbb R^{N}$.
+\textbf{Step 2 --- top-$k_j$ selection.}
+$\;\hat{\boldsymbol\pi}_j^{(1:k_j)},\mathcal S_j^{(1:k_j)}=\mathrm{TopK}(\boldsymbol\pi_j,k_j)$.
+\textbf{Step 3 --- renormalized fusion.}
+\begin{equation}
+\hat x_j=\sum_{m=1}^{k_j}\tilde\pi_j^{(m)}\,E_{\mathcal S_j^{(m)}}(x_j),
+\qquad
+\tilde\pi_j^{(m)}=\frac{\hat\pi_j^{(m)}}{\sum_{m'}\hat\pi_j^{(m')}} .
+\end{equation}
+\begin{plainwords}
+Every pixel-token asks the router ``which specialists suit me?'' A dry token consults one
+specialist; a rainstorm token consults many, and their answers are blended by the router's
+confidence. Capacity follows importance, not frequency.
+\end{plainwords}
+
+\begin{figure}[h]\centering
+\begin{tikzpicture}[node distance=5mm and 8mm]
+\node[data] (in) {ERA5 frames\\$s\times h\times w\times l$};
+\node[block, right=of in] (tok) {Patchify +\\solar enc.};
+\node[block, right=of tok] (dacla) {DACLA\\spatio-temporal\\attention};
+\node[gate, right=of dacla] (gate) {router\\+ intensity\\budget $k$};
+\node[expert, above right=2mm and 8mm of gate] (e1) {Expert 1};
+\node[expert, right=8mm of gate] (e2) {$\cdots$};
+\node[expert, below right=2mm and 8mm of gate] (eN) {Expert $N$};
+\node[block, right=26mm of gate] (fuse) {weighted\\fusion};
+\node[block, right=of fuse] (dec) {Conv decoder\\+ upsample};
+\node[data, right=of dec] (out) {5-class rain\\maps $t{+}1..t{+}j$};
+\draw[arr] (in)--(tok); \draw[arr] (tok)--(dacla); \draw[arr] (dacla)--(gate);
+\draw[arr] (gate)--(e1); \draw[arr] (gate)--(e2); \draw[arr] (gate)--(eN);
+\draw[arr] (e1)--(fuse); \draw[arr] (e2)--(fuse); \draw[arr] (eN)--(fuse);
+\draw[arr] (fuse)--(dec); \draw[arr] (dec)--(out);
+\node[loss, below=6mm of dec] (loss) {Soft Dice + MoE reg.\ + intensity curriculum};
+\draw[arr, dashed] (out)--(loss);
+\end{tikzpicture}
+\caption{PA-Net pipeline. The diamond gate assigns \emph{more experts} to tokens in heavier rain.}
+\end{figure}
+
+\section{Loss functions}
+\textbf{Prediction (Soft Dice over $C_p$ intensity classes):}
+\begin{equation}
+\mathcal L_{\text{pred}}
+=1-\frac{2\sum_{c}\hat p^{(c)}_{i,j}y^{(c)}_{i,j}+\epsilon}
+{\sum_{c}(\hat p^{(c)}_{i,j})^2+\sum_{c}y^{(c)}_{i,j}+\epsilon}.
+\end{equation}
+Dice inherently down-weights the dominant dry class.
+\textbf{Routing health:} dispatch equity (coefficient of variation of expert usage
+$U_e$) and router decisiveness (mean routing entropy):
+\begin{align}
+\mathcal L_{\text{equity}}&=\frac{\mathrm{Std}(U_1/N_{\text{tok}},\dots,U_N/N_{\text{tok}})}
+{\mathrm{Mean}(\cdot)+\epsilon},\\
+\mathcal L_{\text{decisive}}&=\frac{1}{N_{\text{tok}}}\sum_j\Big(-\sum_e \pi_{j,e}\log(\pi_{j,e}+\epsilon)\Big),\\
+\mathcal L_{\text{moe}}&=\mathcal L_{\text{equity}}+\beta\,\mathcal L_{\text{decisive}},\qquad
+\mathcal L_{\text{total}}=\mathcal L_{\text{pred}}+\gamma\,\mathcal L_{\text{moe}},\;\gamma\!\approx\!10^{-2}.
+\end{align}
+\textbf{Intensity-aware curriculum:} per-pixel loss weight
+\begin{equation}
+w(r)=1+\eta\,(r/r_{\text{ref}})^{\alpha_w},
+\end{equation}
+with $\eta,\alpha_w$ ramped from zero during early training ($r_{\text{ref}}\approx$ 90th
+percentile).
+\begin{plainwords}
+Three regularizers keep the expert system healthy: no expert may sit idle (equity), the
+router must commit rather than hedge (decisiveness), and as training matures the loss
+progressively amplifies wet pixels (curriculum) so the extremes are learned late but hard.
+\end{plainwords}
+
+\section{Metrics}
+IoU per category and Threat Score $\mathrm{TS}=H/(H+M+F)$ at the five category thresholds;
+hourly and 6-h aggregate.
+
+\section{Results and ablations}
+Category-averaged on ERA5 (6-h): PA-Net TS 24.62 / IoU 45.38 vs.\ best baseline TAU
+20.58 / 39.76, with 18.9M params (baselines 10--48M). Per-category IoU gains grow with
+intensity: light $+5.5$, moderate $+6.1$, heavy $+5.1$, \emph{rainstorm $+10.8$} over TAU.
+Ablation: PA-MoE alone $+2.15$ IoU / $+1.75$ TS over a vanilla Transformer; DACLA +
+curriculum add another $+2.30$ / $+1.83$.
+
+\begin{lesson}
+(1) The gains concentrate exactly where we need them --- the rarest bins --- and the
+mechanism is a \emph{hard, data-derived intensity threshold} deciding capacity, with the
+learned router only choosing \emph{which} experts, not \emph{how many}. That split of
+responsibilities (hand-set budget, learned identity) limits gate overfitting.
+(2) At inference the intensity that sets the budget must come from a \emph{prior} or the
+model's own prediction --- PA-Net feeds $\mathbf R^{\text{prior}}$ --- which is precisely the
+predicted-bin gating we would need. (3) Their equity/decisiveness regularizers are the
+standard fix for router collapse if we ever train a learned gate.
+\end{lesson}
+
+%% ==========================================================================
+%%  ch02-kgmoe
+%% ==========================================================================
+\chapter{Knowledge-Guided Adaptive Mixture of Experts}\label{ch:kgmoe}
+
+\noindent\textbf{Paper:} \emph{Knowledge-Guided Adaptive Mixture of Experts for Precipitation Prediction}, arXiv:2509.11459 (2025). \url{https://arxiv.org/abs/2509.11459}
+
+\section{Problem and motivation}
+Heterogeneous multi-source observations (radar, satellite, surface) contribute differently
+depending on spatial/temporal context, yet standard architectures treat all inputs
+uniformly. The paper builds an MoE where experts specialize per modality / physical group
+and a router learns instance-wise mixing.
+
+\section{Input data and channels}
+NOAA data over South Florida during Hurricane Ian (23 Sep--1 Oct 2022): $100\times100$ grid
+at 3\,km, hourly (216 steps), 50 vertical levels, 19 variables, grouped by domain knowledge:
+\begin{center}\small
+\begin{tabular}{@{}ll@{}}
+\toprule
+Group & Features \\
+\midrule
+Momentum & wind speed, $u$-wind, $v$-wind \\
+Temperature & 2\,m temperature, dew point \\
+Moisture & precip rate, canopy water, moisture availability, total precip, RH \\
+Mass & cloud base / cloud top pressure \\
+Cloud & cloud cover, low/medium cloud cover \\
+Radiation & GOES brightness temperature (4 channels) \\
+\bottomrule
+\end{tabular}
+\end{center}
+Input window 6\,h of history: $x_t=\{x_t^1,\dots,x_t^N\}$ (per-timestamp averages).
+Split 7:1:2.
+
+\section{Architecture}
+\subsection{Formulation and fusion}
+$Y=f(X)$ with augmented input $X'=X\cup Z$ ($Z$ = external modalities); modalities are
+min--max normalized, summed element-wise, re-normalized.
+
+\subsection{Phase 1 --- expert pre-training with diversity}
+16 independent MLP experts (ReLU). Each epoch, two experts $(i,j)$ are sampled, all others
+frozen, and the pair is updated with
+\begin{equation}
+\mathrm{Loss}=L_1+L_2-\lVert W_1-W_2\rVert,
+\end{equation}
+where $L_{1,2}$ are the two experts' MSEs and the negative weight-distance term pushes
+their parameters apart.
+\begin{plainwords}
+Experts are grown two at a time and explicitly paid to \emph{disagree} in parameter space,
+so the pool ends up with 16 genuinely different views of the data instead of 16 copies.
+\end{plainwords}
+
+\subsection{Phase 2 --- router training over frozen experts}
+Router outputs normalized weights $w_{i,j}\in[0,1]$; prediction is
+\begin{equation}
+\hat y_i=\sum_{j=1}^{E} w_{i,j}\,\hat y_{i,j},\qquad E=16,
+\end{equation}
+optimized by
+\begin{equation}
+\mathrm{Loss}=\frac1N\sum_{i=1}^N\Big(\sum_{j=1}^E w_{i,j}\hat y_{i,j}-y_i\Big)^{\!2},
+\end{equation}
+updating \emph{only} the router.
+\begin{plainwords}
+First build a diverse committee, then freeze it and train only the chairperson who decides
+how much to trust each member for each input. Decoupling the two stages prevents experts
+and router from chasing each other.
+\end{plainwords}
+
+\begin{figure}[h]\centering
+\begin{tikzpicture}[node distance=5mm and 9mm]
+\node[data] (in) {19 vars / 6 groups\\6\,h history};
+\node[block, right=of in] (norm) {min--max norm\\+ fusion};
+\node[expert, above right=6mm and 10mm of norm] (e1) {Expert 1 (frozen)};
+\node[expert, right=10mm of norm] (e2) {$\cdots$ 16 MLPs};
+\node[expert, below right=6mm and 10mm of norm] (e3) {Expert 16 (frozen)};
+\node[gate, below=10mm of norm] (r) {Router\\$w_{i,1..16}$};
+\node[block, right=32mm of norm] (sum) {$\sum_j w_j\hat y_j$};
+\node[data, right=of sum] (out) {precip rate $\hat y$};
+\draw[arr] (in)--(norm);
+\draw[arr] (norm)--(e1); \draw[arr] (norm)--(e2); \draw[arr] (norm)--(e3);
+\draw[arr] (norm)--(r);
+\draw[arr] (e1)--(sum); \draw[arr] (e2)--(sum); \draw[arr] (e3)--(sum);
+\draw[arr] (r)-|(sum);
+\draw[arr] (sum)--(out);
+\end{tikzpicture}
+\caption{KG-AMoE: two-phase training --- diversity-regularized expert pool, then a router over frozen experts.}
+\end{figure}
+
+\section{Losses, metrics, results}
+Losses as above (MSE-based, diversity term in phase 1). Metrics: MAE / MSE / RMSE
+(regression only; no thresholds). Results: Adaptive MoE MAE 0.212 vs.\ 0.309 (plain MoE),
+0.400 (LSTM), 0.587 (MLP). Ablations: removing expert specialization (diversity phase)
+doubles MAE ($0.212\to0.448$); removing pre-training costs 46\% MAE.
+
+\begin{lesson}
+The two-phase recipe --- train specialists first, freeze them, then train a light combiner
+--- is directly portable to our setting: train per-bin correction heads separately, then
+learn (or hand-set) a small blender. Freezing the experts while fitting the gate is the
+cheapest guard against co-adaptation, and a fixed blender has near-zero transfer risk.
+The diversity penalty matters most in their ablations; for us, per-bin data separation
+already enforces diversity structurally.
+\end{lesson}
+
+%% ==========================================================================
+%%  ch03-mpmoe
+%% ==========================================================================
+\chapter{MP-MoE: Matrix-Profile-Guided Mixture of Experts}\label{ch:mpmoe}
+
+\noindent\textbf{Paper:} \emph{MP-MoE: Matrix Profile-Guided Mixture of Experts for Precipitation Forecasting}, arXiv:2603.25046. \url{https://arxiv.org/pdf/2603.25046}
+
+\section{Problem and motivation}
+Post-processing NWP rainfall with point-wise losses (MSE/MAE) suffers the \emph{double
+penalty}: a forecast with the right storm shape but a small time shift is punished twice,
+so models learn to ``peak-shave'' --- suppress extremes to reduce variance. MP-MoE keeps an
+MoE over NWP ensemble members but replaces part of the objective with a \emph{structural}
+similarity (Matrix Profile) that tolerates small time lags.
+
+\section{Input data}
+Two Vietnamese basins (Ban Nhung: mountainous, 0--2400\,m; Song Chay: $>2000$\,mm/yr,
+convective). Gating features: large-scale GFS variables (humidity, winds). Experts: NWP
+members (WRF variants, COMS, GFS, ICON). Ground truth: rain gauges. Z-score normalization.
+Chronological 7:3 split. Subsequence length $m=3$\,h; max temporal shift $\Delta=3$\,h.
+
+\section{Architecture}
+\textbf{Gate} (4-layer MLP + softmax) over $K$ NWP experts:
+\begin{equation}
+p_{k,t}=\frac{\exp(G_k(X_t))}{\sum_{j=1}^{K}\exp(G_j(X_t))},\qquad
+\hat Y_t=\sum_{k=1}^{K}p_{k,t}\,E_{k,t}.
+\end{equation}
+\textbf{Matrix-Profile distance} between an expert's recent 3-h trajectory
+$\mathbf w^{E}_{k,t}=[e_{k,t-m+1},\dots,e_{k,t}]$ and ground-truth windows within
+$\pm\Delta$:
+\begin{equation}
+D_{\min}(\mathbf E_k,\mathbf Y)=\min_{\tau\in[t-\Delta,\,t+\Delta]}
+\big\lVert \mathbf w^{E}_{k,t}-\mathbf w^{Y}_{\tau}\big\rVert_2 .
+\end{equation}
+Because experts and observations are fixed inputs, $D_{\min}$ is a \emph{static penalty
+coefficient} --- no differentiation through the discrete $\min$ is needed. Deliberately
+\emph{unnormalized} Euclidean (not z-normalized MP) so volume errors still count.
+\begin{plainwords}
+Each weather model is judged not on ``were you right at exactly 3\,pm?'' but on ``does your
+last three hours match \emph{any} three-hour stretch of reality within $\pm3$\,h?'' The gate
+then learns to trust models that get the shape right, even if slightly early or late.
+\end{plainwords}
+
+\begin{figure}[h]\centering
+\begin{tikzpicture}[node distance=5mm and 9mm]
+\node[data] (gfs) {GFS large-scale\\features $X_t$};
+\node[gate, right=of gfs] (g) {softmax\\gate $p_{k,t}$};
+\node[expert, above right=6mm and 10mm of g] (e1) {WRF variants};
+\node[expert, right=10mm of g] (e2) {GFS / ICON};
+\node[expert, below right=6mm and 10mm of g] (e3) {COMS};
+\node[block, right=30mm of g] (mix) {$\sum_k p_k E_k$};
+\node[data, right=of mix] (out) {$\hat Y_t$};
+\node[loss, below=8mm of mix] (l) {$(1{-}\lambda)$MSE $+\ \lambda\sum_k p_k D_{\min}$};
+\draw[arr] (gfs)--(g);
+\draw[arr] (e1)--(mix); \draw[arr] (e2)--(mix); \draw[arr] (e3)--(mix);
+\draw[arr] (g)--(mix); \draw[arr] (mix)--(out);
+\draw[arr,dashed] (out)--(l);
+\end{tikzpicture}
+\caption{MP-MoE: gate over fixed NWP experts; the MP term rewards structural match within $\pm\Delta$.}
+\end{figure}
+
+\section{Loss}
+\begin{align}
+\mathcal L_{\text{total}}&=(1-\lambda)\,\mathcal L_{\text{MSE}}+\lambda\,\mathcal L_{\text{MP}},\qquad \lambda=0.6\ \text{optimal},\\
+\mathcal L_{\text{MSE}}&=\tfrac1N\sum_i (Y_i-\hat Y_i)^2,\qquad
+\mathcal L_{\text{MP}}=\tfrac1N\sum_t\sum_k P_{k,t}\,D_{\min}(\mathbf E^{(t)}_k,\mathbf Y^{(t)}).
+\end{align}
+
+\section{Metrics and results}
+MAE (1\,h and 12/24/48\,h accumulations), DTW, CSI-M (mean CSI over 1/3/5\,mm).
+Ban Nhung: MAE$_{1h}$ 0.357 vs.\ 0.440 best baseline; CSI-M 0.216 vs.\ 0.121 best NWP
+member ($18\times$ over learning baselines). Ablation: dropping MSE hurts volume (DTW
+$+32\%$ on Song Chay); dropping MP hurts alignment. Low $\lambda$ reproduces peak-shaving
+(CSI-M $\approx0.06$).
+
+\begin{lesson}
+Two transferable ideas: (a) a gate can select among \emph{fixed, pre-existing predictors}
+--- in our world, among frozen model variants (v9a, v12, v14 heads) --- with only the tiny
+gate trained; (b) an explicitly tolerance-to-misalignment term in the loss counters
+peak-shaving. Given our finding that motion is sub-pixel, a \emph{spatial} $\pm1$-pixel
+min-distance analog is more relevant than a temporal one, and like MP it can be a static
+per-sample weight, adding no differentiability burden.
+\end{lesson}
+
+%% ==========================================================================
+%%  ch04-dpsformer
+%% ==========================================================================
+\chapter{DPSformer: Dual-Path Long-Tail-Aware Post-Processing}\label{ch:dpsformer}
+
+\noindent\textbf{Paper:} \emph{DPSformer: A long-tail-aware model for improving heavy rainfall prediction}, arXiv:2509.25208 (2025). \url{https://arxiv.org/abs/2509.25208}
+
+\section{Problem and motivation}
+Post-process NWP precipitation where heavy rain is rare. Central claim, validated
+empirically: computer-vision long-tail tricks (logit adjustment, focal loss, resampling)
+that recalibrate the \emph{classifier} fail here because the bottleneck is
+\emph{feature representation} of rare events, not the decision boundary. So the fix is
+architectural: a dedicated high-resolution branch whose only job is heavy-rain features.
+
+\section{Input data}
+\begin{itemize}[nosep]
+\item Inputs: ECMWF TIGGE forecasts, 27 variables --- T, $z$, $u$, $v$, $q$ at
+  500/700/850/925\,hPa + surface (2\,m T, 10\,m winds, total precip, total column water,
+  CAPE, MSLP); $0.25^\circ$, 6-h steps, $64\times64$ domain over China (2007--2012).
+\item Target: TRMM 3B42 V7, 6-h accumulations, $0.25^\circ$.
+\item Output: 6 intensity classes: $<0.1$, 0.1--3, 3--10, 10--20, 20--50, $\ge50$\,mm/6h.
+\item Splits: 2007--2010 train (11{,}688), 2011 val, 2012 test.
+\end{itemize}
+
+\section{Architecture}
+\textbf{Backbone branch:} SegFormer-b0 with progressive downsampling (global context).
+\textbf{Spatial branch:} identical Transformer blocks but \emph{no downsampling} --- fixed
+high-resolution maps preserving convective-scale detail.
+\textbf{Adaptive feature fusion:} concatenate, channel-attention reweight, then predict
+per-pixel resampling offsets from a cosine-similarity map $\mathcal S^l$ of each pixel to
+its 8 neighbours:
+\begin{align}
+\mathcal D^{l}&=\mathrm{Conv}_{3\times3}(\mathrm{Concat}(\mathcal Z^{l},\mathcal S^{l})),\\
+\mathcal A^{l}&=\mathrm{Sigmoid}(\mathrm{Conv}_{3\times3}(\mathrm{Concat}(\mathcal Z^{l},\mathcal S^{l}))),\\
+\mathcal O^{l}&=\mathcal D^{l}\cdot\mathcal A^{l}\in\mathbb R^{2G\times H\times W},
+\end{align}
+with $\mathcal Z^l$ the fused map, $G$ resampling groups; offsets let coherent interior
+features overwrite noisy boundary features.
+\begin{plainwords}
+Two parallel readers of the same 27-channel NWP input: one zooms out (backbone), one never
+zooms out (spatial branch). The fusion step then nudges each pixel to borrow features from
+the most self-consistent neighbouring location, cleaning up rain-cell boundaries.
+\end{plainwords}
+
+\begin{figure}[h]\centering
+\begin{tikzpicture}[node distance=5mm and 8mm]
+\node[data] (in) {TIGGE NWP\\27 ch, $64^2$};
+\node[block, above right=4mm and 9mm of in] (bb) {SegFormer-b0\\(downsampling)};
+\node[expert, below right=4mm and 9mm of in] (sb) {Spatial branch\\(full res, heavy-rain)};
+\node[block, right=34mm of in] (fuse) {Adaptive fusion\\(ch-attn + offsets $\mathcal O^l$)};
+\node[block, right=of fuse] (dec) {Decoder};
+\node[data, right=of dec] (out) {6-class rain map};
+\node[loss, below=6mm of bb] (l1) {$\mathcal L_{\text{main}}$: CE(LA) + Dice};
+\node[loss, below=6mm of sb] (l2) {$\mathcal L_{\text{spatial}}$: Dice + WCE(BLV)};
+\draw[arr] (in)--(bb); \draw[arr] (in)--(sb);
+\draw[arr] (bb)--(fuse); \draw[arr] (sb)--(fuse);
+\draw[arr] (fuse)--(dec); \draw[arr] (dec)--(out);
+\draw[arr,dashed] (bb)--(l1); \draw[arr,dashed] (sb)--(l2);
+\end{tikzpicture}
+\caption{DPSformer: a hard-wired two-branch split --- global context vs.\ high-resolution heavy-rain features --- with its own long-tail loss per branch.}
+\end{figure}
+
+\section{Loss functions}
+\begin{equation}
+\mathcal L_{\text{overall}}=(1-\alpha)\mathcal L_{\text{main}}+\alpha\,\mathcal L_{\text{spatial}},\quad \alpha=0.5 .
+\end{equation}
+\textbf{Spatial branch} ($\gamma=0.7$):
+$\mathcal L_{\text{spatial}}=\gamma\mathcal L_{\text{Dice}}+(1-\gamma)\mathcal L_{\text{WCE}}(\hat z)$,
+with Balancing Logit Variation noise injected per class:
+\begin{equation}
+\hat z_i^{k}=z_i^{k}+\frac{c_k}{\max_j c_j}\,\mathcal N(0,\sigma^2),\qquad
+c_k=\log\!\Big(\frac{\sum_j q_j}{q_k}\Big),\ \sigma=0.5,
+\end{equation}
+($q_k$ = class counts; rare classes get larger logit noise) and WCE weights
+$\sqrt{1/\text{freq}}$.
+\textbf{Main branch:}
+$\mathcal L_{\text{main}}=(1-\gamma)\mathcal L_{\text{CE}}(\tilde z)+\gamma\mathcal L_{\text{Dice}}$
+with logit adjustment $\tilde z_i^{k}=z_i^{k}+\tau\log\pi_k$, $\tau=0.5$ ($\pi_k$ = class
+prior). Dice merges classes 0--3 into background, keeping only heavy classes 4--5 as
+positives:
+$\mathcal L_{\text{Dice}}=1-\frac{2TP}{2TP+FP+FN}$.
+\begin{plainwords}
+The Dice loss literally only cares about heavy rain: everything below 20\,mm/6h is
+``background.'' BLV shakes rare-class logits during training so their decision regions
+widen; logit adjustment shifts scores by log-prior so rare classes aren't drowned out.
+\end{plainwords}
+
+\section{Metrics}
+CSI, ETS, POD, MAR, FAR, F1, SEDI, FSS (5-pixel window) at thresholds 0.1/3/10/20/50\,mm/6h.
+
+\section{Results and ablations}
+At $\ge50$\,mm/6h: CSI 0.067 vs.\ 0.050 (SegFormer), 0.012 (raw TIGGE); POD 0.220 vs.\
+0.126; best SEDI and F1. On top-1\% heaviest cases, CSI $\approx0.18$ ($2\times$ next best).
+Ablation: high-res features $+0.005$ CSI, dual-path $+0.005$ and POD $0.127\to0.170$, dual
+loss to 0.067/0.220. Bigger SegFormers (27M params) do \emph{not} help; DPSformer's
+feature-quality score (CH 19.7 vs.\ $\approx2.5$) explains the gap. CV long-tail methods
+transferred naively give zero or negative gains.
+
+\begin{lesson}
+This is the strongest evidence for our plan: a \emph{hard-wired} heavy-rain branch beats
+both bigger uniform models and loss-only long-tail fixes, because the failure is in the
+features. Their diagnosis transfers: our base model's heavy-rain features, not its output
+calibration, are the thing a ``very-high expert'' must replace. Also note their Dice trick
+--- collapse all non-target bins to background per branch --- which is exactly a per-expert
+loss for a binned-expert design, and needs no gate at all at train time.
+\end{lesson}
+
+%% ==========================================================================
+%%  ch05-oya
+%% ==========================================================================
+\chapter{Oya: Two-Stage Detection + Regression from Geostationary IR}\label{ch:oya}
+
+\noindent\textbf{Paper:} \emph{Oya: Deep Learning for Accurate Global Precipitation Estimation} (NASA/Google), arXiv:2511.10562. \url{https://arxiv.org/html/2511.10562}
+
+\section{Problem and motivation}
+Quasi-global, real-time rain estimation from geostationary imagery for regions without
+radar (most of Africa). Single-IR-channel operational algorithms (PERSIANN/PDIR) are weak;
+PMW-based IMERG is accurate but latent. Oya learns from the full GEO spectrum against
+spaceborne radar truth.
+
+\section{Input data --- \emph{the closest setup to ours}}
+\begin{itemize}[nosep]
+\item GEO satellites: GOES-16/18 (ABI), Meteosat-9/10 (SEVIRI), Himawari-8/9 (AHI);
+  coverage 60$^\circ$N--60$^\circ$S.
+\item Channels: VIS 0.47/0.51/0.64\,$\mu$m; NIR 0.86--2.3\,$\mu$m; IR 3.9--13.3\,$\mu$m
+  (water vapour levels, cloud phase, window channels) --- i.e.\ all bands, not just 10.7\,$\mu$m.
+\item Grid: 5\,km equirectangular; $128\times128$ patches (640\,km)$^2$.
+\item Truth: GPM CORRA v07 (DPR dual-frequency radar, 5\,km) --- sparse swaths, so a validity
+  mask $m_{ij}$ restricts the loss; IMERG Final v07B used for \emph{pre-training} only.
+\end{itemize}
+
+\section{Architecture: two U-Nets, multiplied}
+\begin{equation}
+f(\boldsymbol\theta,\mathbf x)=f_1(\theta_1,\mathbf x)\cdot f_2(\theta_2,\mathbf x),
+\end{equation}
+$f_1$: U-Net rain/no-rain classifier (sigmoid, threshold 0.2\,mm/h);
+$f_2$: U-Net regressor predicting $\log$ rain rate, trained \emph{only on raining pixels},
+output exponentiated. Identical U-Net topologies (encoder--decoder + skips), AdamW.
+\begin{plainwords}
+One network answers ``is it raining here?'', the other ``given that it rains, how much?''.
+Multiplying them means the regressor never wastes capacity on the 95\% dry pixels, and the
+log-space target tames the power-law intensity distribution.
+\end{plainwords}
+
+\begin{figure}[h]\centering
+\begin{tikzpicture}[node distance=5mm and 9mm]
+\node[data] (in) {GEO patch\\$128^2\times C$ (VIS+NIR+IR)};
+\node[block, above right=4mm and 10mm of in] (c) {U-Net $f_1$\\detection};
+\node[expert, below right=4mm and 10mm of in] (q) {U-Net $f_2$\\$\log$-rate QPE};
+\node[block, right=40mm of in] (mul) {$f_1\cdot f_2$};
+\node[data, right=of mul] (out) {rain rate\\mm/h, 5\,km};
+\node[loss, below=6mm of c, xshift=-6mm] (l1) {masked weighted BCE};
+\node[loss, below=6mm of q, xshift=-2mm] (l2) {masked $L_2$ in log-space\\$\times$ LDS weights};
+\draw[arr] (in)--(c); \draw[arr] (in)--(q);
+\draw[arr] (c)--(mul); \draw[arr] (q)--(mul); \draw[arr] (mul)--(out);
+\draw[arr,dashed] (c)--(l1); \draw[arr,dashed] (q)--(l2);
+\end{tikzpicture}
+\caption{Oya: hard two-stage split --- occurrence $\times$ conditional intensity --- supervised only inside GPM CORRA swaths.}
+\end{figure}
+
+\section{Loss functions}
+Classification (18:1 imbalance, class weights $w_{\text{pos}},w_{\text{neg}}$):
+\begin{equation}
+\mathcal L_1=-\!\!\sum_{ij:\,m_{ij}=1}\!\! w_{\text{pos}}\,y_{ij}\log\hat p_{ij}
++w_{\text{neg}}(1-y_{ij})\log(1-\hat p_{ij}).
+\end{equation}
+Regression with Label Distribution Smoothing (LDS):
+\begin{equation}
+\mathcal L_2=\!\!\sum_{ij:\,y_{ij}>0.2}\!\! w_{ij}\big(\log\hat P_{ij}-\log P_{ij}\big)^2,
+\qquad w_{ij}=\frac{1}{\hat\rho(y_{ij})},\quad
+\hat\rho(y)=\frac1n\sum_k K(y-y_k,\sigma),
+\end{equation}
+i.e.\ inverse kernel-density weights so rare heavy rates count more.
+\begin{plainwords}
+LDS = smooth the histogram of rain rates with a Gaussian kernel, then weight each pixel's
+loss by one over that smoothed density. Heavy rates are rare $\Rightarrow$ low density
+$\Rightarrow$ big weight.
+\end{plainwords}
+
+\section{Metrics and thresholds}
+CSI, POD, FAR, frequency bias at light $\ge0.2$, medium $\ge1.0$, heavy $\ge2.4$,
+extreme $\ge7.0$\,mm/h, always against CORRA.
+
+\section{Results and ablations}
+Africa: CSI 0.521 vs.\ IMERG Final 0.414, IMERG Early 0.447, CRR 0.212 --- an IR-only model
+\emph{beating} the gauge-corrected PMW product at light/medium rates. Ablations (CSI
+light/extreme): all channels vs.\ 10.7\,$\mu$m only $0.490/0.205$ vs.\ $0.319/0.145$;
+LDS on/off: extreme $0.205$ vs.\ $0.148$ ($+0.057$) with zero cost at light rates;
+IMERG pre-training $+0.03$ everywhere; patch size saturates at $64^2$ (320\,km context).
+
+\begin{lesson}
+Oya is our problem, solved at global scale: GEO IR $\to$ GPM radar truth, sparse-swath
+masked loss, log-space regression, detection-times-intensity factorization. Three
+numbers to remember: full spectral stack $\gg$ single IR channel; LDS buys $+0.06$ CSI at
+extremes for free; $\sim$320\,km of context is enough (matches our 41-grid finding that
+motion/advection is negligible --- context, not flow, carries the signal). The
+two-stage design is the ``bin-expert'' idea with two bins; our proposal generalizes it to
+mid/high/extreme conditional regressors.
+\end{lesson}
+
+%% ==========================================================================
+%%  ch06-leadsee
+%% ==========================================================================
+\chapter{Leadsee-Precip: Information-Balanced Loss Weighting}\label{ch:leadsee}
+
+\noindent\textbf{Paper:} \emph{Leadsee-Precip: A Deep Learning Diagnostic Model for Precipitation}, arXiv:2411.12640. \url{https://arxiv.org/pdf/2411.12640}
+
+\section{Problem and motivation}
+Global AI weather models (GraphCast, Pangu, FuXi) do well on smooth variables but poorly on
+precipitation, especially heavy events, because (a) ERA5 precipitation is biased and (b)
+MSE training under a long tail optimizes for moderate rain. Leadsee-Precip diagnoses
+precipitation from circulation fields, trains against satellite-derived rain (CMORPH), and
+introduces an \emph{information-balance} (IB) loss weighting.
+
+\section{Input data}
+69 channels: $Z,Q,T,U,V$ at 13 pressure levels + $U_{10},V_{10},T_{2m}$, MSLP;
+$0.25^\circ$ global ($721\times1440$, 60$^\circ$S--60$^\circ$N); target = 6-h accumulated
+CMORPH satellite precipitation (not ERA5). China fine-tune: CROA 5\,km analysis;
+validation vs.\ $\sim$10{,}470 stations.
+
+\section{Architecture}
+3-D ConvNets for upper-air stacks (capturing vertical correlation), 2-D ConvNets for
+surface; concatenation with a 3-channel learnable static layer; encoder $\to$ bottleneck of
+16 MogaNet blocks $\to$ decoder; two shortcut connections; PixelShuffle upsampling for the
+5\,km China model (fine-tuned with LoRA on the bottleneck FC layers + decoder convs).
+\begin{align}
+x_{\text{ua}},x_{\text{sa}}&=\mathrm{Conv3D}(X_{\text{ua}}),\ \mathrm{Conv2D}(X_{\text{sa}}),\\
+h&=\mathrm{MogaNet}([x_{\text{ua}},x_{\text{sa}},s]),\qquad
+P=\mathrm{Upsample}(h)+\text{shortcut}.
+\end{align}
+
+\section{The Information-Balance loss (core idea)}
+Precipitation values are binned into 92 adaptive-width bins with empirical probability
+$P(y_i)$; each bin's loss weight is its self-information raised to a temperature $\tau$:
+\begin{equation}
+W_i=\frac{\big[-\log P(y_i)\big]^{\tau}}{\sum_j\big[-\log P(y_j)\big]^{\tau}},\qquad \tau=2,
+\qquad
+\mathcal L=\sum_i W_i\,(y_i-\hat y_i)^2 .
+\end{equation}
+\begin{plainwords}
+Shannon's idea applied to rain: a 100\,mm event is ``surprising,'' so it carries more
+information, so it gets proportionally more gradient. The temperature $\tau$ sharpens the
+contrast between common and rare bins; $\tau=2$ was chosen by ablation.
+\end{plainwords}
+
+\begin{figure}[h]\centering
+\begin{tikzpicture}[node distance=5mm and 9mm]
+\node[data] (in) {69-ch circulation\\$0.25^\circ$ global};
+\node[block, right=of in] (fe) {3D/2D Conv\\feature extraction};
+\node[block, right=of fe] (mid) {Encoder $\to$\\16 MogaNet\\$\to$ Decoder};
+\node[block, right=of mid] (up) {Upsample\\(+PixelShuffle 5\,km)};
+\node[data, right=of up] (out) {6-h precip};
+\node[loss, below=6mm of mid] (l) {IB-weighted MSE, $W_i\propto[-\log P(y_i)]^{2}$, 92 bins};
+\draw[arr] (in)--(fe); \draw[arr] (fe)--(mid); \draw[arr] (mid)--(up); \draw[arr] (up)--(out);
+\draw[arr,dashed] (out)|-(l);
+\draw[arr] (fe) to[bend right=20] (up);
+\end{tikzpicture}
+\caption{Leadsee-Precip: one network; the task division lives entirely in the loss weights.}
+\end{figure}
+
+\section{Metrics and results}
+TS and FSS ($7\times7$ window) at 0.1/1/5/10/25/50/100\,mm/6h. Global: TS 0.185, FSS 0.570
+at 25\,mm/6h. Vs.\ others (qualitative): best heavy-rain accuracy $>50$\,mm/24h among
+DL models; coupling to FuXi forecasts degrades skill (circulation errors propagate);
+overestimates drizzle $<1$\,mm/6h. LoRA fine-tune: TS $+0.03$--$0.04$ across thresholds.
+
+\begin{lesson}
+IB weighting is the cleanest loss-only baseline for us: derive $P(y)$ from GPM training
+labels (per our derive-hyperparams-from-data rule), pick $\tau$ by CV, one-line change.
+It should be run as the \emph{control} against which the binned-expert architecture must
+justify itself: if experts don't beat IB-weighted single-model, they aren't earning their
+transfer risk. Also a caution: their drizzle overestimation shows aggressive tail weighting
+buys heavy-rain skill by degrading the head --- watch the light-rain bins.
+\end{lesson}
+
+%% ==========================================================================
+%%  ch07-wadepre
+%% ==========================================================================
+\chapter{WADEPre: Wavelet Coarse-to-Fine Decomposition}\label{ch:wadepre}
+
+\noindent\textbf{Paper:} \emph{WADEPre: A Wavelet-based Decomposition Model for Extreme Precipitation Nowcasting with Multi-Scale Learning}, arXiv:2602.02096 (2026). \url{https://arxiv.org/abs/2602.02096}
+
+\section{Problem and motivation}
+Three bottlenecks: (C1) regression-to-the-mean --- MSE gradients dominated by background,
+blurring extreme cores; (C2) Fourier methods lack spatial locality, producing ghosting at
+sharp convective boundaries; (C3) modelling frequency bands independently breaks physical
+consistency. Answer: split by \emph{wavelet band} (not intensity), give each band its own
+network, and re-harmonize with a physics-aware refiner.
+
+\section{Input data}
+SEVIR (US radar, 384\,km, 5-min) and Shanghai radar (501\,km, 6-min); both resized to
+$128\times128$, single channel, $T_{\text{in}}{=}6\to T_{\text{out}}{=}6$ frames.
+
+\section{Architecture}
+\subsection{Wavelet split}
+2-D DWT recursively:
+\begin{equation}
+\boldsymbol A^{l}=(L\otimes L)\boldsymbol A^{l-1}\!\downarrow\!2,\quad
+\boldsymbol D^{l}_{h}=(L\otimes H)\boldsymbol A^{l-1}\!\downarrow\!2,\quad
+\boldsymbol D^{l}_{v}=(H\otimes L)\boldsymbol A^{l-1}\!\downarrow\!2,\quad
+\boldsymbol D^{l}_{d}=(H\otimes H)\boldsymbol A^{l-1}\!\downarrow\!2,
+\end{equation}
+$\boldsymbol A$ = storm skeleton (low freq.), $\boldsymbol D$ = texture/boundaries (high freq.).
+
+\subsection{A-Net (deterministic advection expert)}
+Encode $\boldsymbol Z_{\text{enc}}=\mathrm{Conv2d}(\boldsymbol A_{\text{seq}})$, temporal
+injection $\boldsymbol Z_{\text{inj}}=\mathrm{Conv3d}(\boldsymbol A_{\text{seq}})$, fuse
+$1{\times}1$; then stacked blocks
+\begin{equation}
+\boldsymbol Z_k=\mathrm{DilatedResNet}(\boldsymbol Z_{k-1},d_k),\ d_k=2^{k};\qquad
+\boldsymbol Z_{k+1}=\mathrm{MLP}(\boldsymbol Z_k)+\boldsymbol Z_k .
+\end{equation}
+Reconstruction repeats the \emph{last observed} detail coefficients:
+$\boldsymbol Y_A=\mathrm{IDWT}(\boldsymbol A_{\text{pred}},\mathrm{Repeat}(\boldsymbol D_{\text{last}},T))$.
+
+\subsection{D-Net (stochastic convection expert)}
+Shared temporal MLP over detail coefficients, a bidirectional FPN across wavelet levels
+(bottom-up texture, top-down structure), and Iterative Detail Refinement:
+\begin{equation}
+\boldsymbol V^{l}_{\text{IDR}}=\boldsymbol V^{l}_{\text{FPN}}+\mathrm{IDR}(\boldsymbol V^{l}_{\text{FPN}}),
+\qquad
+\boldsymbol Y_D=\mathrm{IDWT}(\mathrm{Repeat}(\boldsymbol A_{\text{last}},T),\boldsymbol D_{\text{pred}}).
+\end{equation}
+
+\subsection{Refiner (harmonizer)}
+Kinematic coupling $f_{KC}(\boldsymbol Y_A,\boldsymbol Y_D)$ anchors convective cores to the
+advection skeleton; drift correction $f_{DC}(\boldsymbol Y_{AD}-\boldsymbol X_{\text{last}})$
+is a soft inertial constraint. Final:
+\begin{equation}
+\boldsymbol Y_{\text{pred}}=\boldsymbol Y_{AD}
++\mathrm{Conv2D}\big([\,f_{KC}(\boldsymbol Y_A,\boldsymbol Y_D),\ f_{DC}(\boldsymbol Y_{AD}-\boldsymbol X_{\text{last}})\,]\big).
+\end{equation}
+\begin{plainwords}
+One expert moves the big blobs (where the storm goes), one paints the sharp edges and
+cells (what it looks like up close), and a referee stitches them so the edges sit on the
+blobs and nothing teleports relative to the last observation.
+\end{plainwords}
+
+\begin{figure}[h]\centering
+\begin{tikzpicture}[node distance=4mm and 7mm]
+\node[data] (in) {radar frames};
+\node[block, right=of in] (dwt) {2-D DWT};
+\node[expert, above right=3mm and 8mm of dwt] (a) {A-Net\\(low freq.,\\advection)};
+\node[expert, below right=3mm and 8mm of dwt] (d) {D-Net\\(high freq.,\\convection)};
+\node[block, right=32mm of dwt] (ref) {Refiner\\$f_{KC}+f_{DC}$};
+\node[data, right=of ref] (out) {$\boldsymbol Y_{\text{pred}}$};
+\draw[arr] (in)--(dwt); \draw[arr] (dwt)--(a); \draw[arr] (dwt)--(d);
+\draw[arr] (a)--(ref); \draw[arr] (d)--(ref); \draw[arr] (ref)--(out);
+\node[loss, below=6mm of ref] (l) {$\mathcal L_{\text{pred}}+w(t)\mathcal L_A+\lambda_D\mathcal L_D+\lambda_M\mathcal L_{\text{Mixed}}$};
+\draw[arr,dashed] (out)--(l);
+\end{tikzpicture}
+\caption{WADEPre: task division by frequency band, curriculum from coarse to fine.}
+\end{figure}
+
+\section{Loss and curriculum}
+\begin{align}
+\mathcal L_{\text{total}}&=\mathcal L_{\text{pred}}+w(t)\,\mathcal L_A+\lambda_D\mathcal L_D+\lambda_{\text{Mixed}}\mathcal L_{\text{Mixed}},\\
+\mathcal L_A&=1-\mathrm{ZNCC}(\boldsymbol A_{\text{pred}},\boldsymbol A_{\text{target}}),\qquad
+w(t)=\max(1-t/T_{\text{decay}},\lambda_{\min}),\\
+\mathcal L_D&=\sum_{l}2^{-l}\,\mathrm{MSE}(\boldsymbol D^l_{\text{pred}},\boldsymbol D^l_{\text{target}}),\qquad
+\mathcal L_{\text{Mixed}}=\mathrm{MSE}\Big(\tfrac{\boldsymbol Y_A+\boldsymbol Y_D+\boldsymbol Y_{AD}}{3},\boldsymbol Y_{\text{target}}\Big).
+\end{align}
+The annealed $w(t)$ is a coarse-to-fine curriculum: learn structure first, texture later.
+
+\section{Metrics and results}
+CSI at 6 SEVIR thresholds (16..219) and 4 Shanghai thresholds (20..40\,dBZ), CSI-M, HSS,
+SSIM, RMSE. SEVIR: CSI-219 0.1159 vs.\ AlphaPre 0.0823 ($+41\%$); best CSI-M/HSS/SSIM,
+slightly worse RMSE (double penalty of sharp forecasts). Ablations: removing A-Net
+collapses CSI-M $0.416\to0.191$; removing the curriculum $w(t)$ is the largest loss-side
+drop ($-7.8\%$ CSI-M); removing the Refiner causes spectral ringing.
+
+\begin{lesson}
+Even when experts split by \emph{frequency} rather than intensity, the pattern repeats:
+each expert has its own loss, a curriculum orders easy$\to$hard, and a small fusion module
+must repair inter-expert consistency. For a binned-expert design the analog of their
+Refiner is a final blending layer that prevents seams at bin boundaries --- expect to need
+one, and expect the ablation to show it matters.
+\end{lesson}
+
+%% ==========================================================================
+%%  ch08-recticast
+%% ==========================================================================
+\chapter{RectiCast: Rectifying Distribution Shift in Cascades}\label{ch:recticast}
+
+\noindent\textbf{Paper:} \emph{RectiCast: Rectifying Distribution Shift in Cascaded Precipitation Nowcasting}, arXiv:2511.17628. \url{https://arxiv.org/abs/2511.17628}
+
+\section{Problem and motivation}
+Cascaded nowcasters feed a deterministic model's mean $\mu$ into a generative model. But the
+deterministic mean drifts and blurs with lead time (temporal distribution shift), so the
+generative stage is forced to learn a \emph{mixture} of systematic shift and genuine local
+stochasticity --- the two interfere. RectiCast inserts a \emph{Rectifier} that removes the
+shift before the \emph{Generator} adds stochastic detail.
+
+\section{Input data}
+SEVIR (20{,}394 sequences 2017--2020, 1\,km, 5-min) and MeteoNet (France 2016--2018);
+downsampled to $128\times128$; predict 20 frames from 5.
+
+\section{Architecture}
+Three stages, flow matching (FM) throughout. FM preliminaries: trajectory
+$x_t=(1-t)\epsilon+tx$, loss $L_{FM}=\lVert f_\theta(x_t,t)-(x-\epsilon)\rVert^2$, Euler
+sampling $x_{t+\Delta t}=x_t+\Delta t\,f_\theta(x_t,t)$.
+
+\textbf{1. Backbone} $D_{\theta_1}$: $\mathcal L_{\theta_1}=\mathbb E\lVert\mu^{\text{raw}}-y\rVert^2$.
+
+\textbf{2. Rectifier} $\mathcal R_{\theta_2}$: horizon cut into $m$-frame segments; learns
+$p_{\theta_2}(\mu_i^{\text{rec}}\mid \mu_i^{\text{raw}},\mu_{i-1}^{\text{rec}},i)$ where the
+rectification target is the backbone's \emph{first-segment} (i.e.\ unshifted) prediction
+$\mu_i^{\text{rec}}=D_{\theta_1}(s_{i-1})_1$:
+\begin{equation}
+\mathcal L_{\theta_2}=\mathbb E\Big\lVert
+\mathcal R_{\theta_2}(z_t,\mu_i^{\text{raw}},\mu_{i-1}^{\text{rec}},i,t)-(\mu_i^{\text{rec}}-\epsilon)
+\Big\rVert^2,\qquad z_t=(1-t)\epsilon+t\mu_i^{\text{rec}}.
+\end{equation}
+
+\textbf{3. Generator} $\mathcal G_{\theta_3}$: learns local stochasticity conditioned on the
+rectified mean:
+\begin{equation}
+\mathcal L_{\theta_3}=\mathbb E\Big\lVert
+\mathcal G_{\theta_3}(z_t,\hat y_{i-1},\mu_i^{\text{rec}},t)-(y_i-\epsilon)
+\Big\rVert^2,\qquad z_t=(1-t)\epsilon+ty_i .
+\end{equation}
+Both are U-Nets with spatio-temporal blocks; conditions enter by channel concatenation
+(fine detail) and FiLM side-injection in deep layers only (large-scale guidance, prevents
+shortcuts). Training: backbone first, then Rectifier and Generator in parallel with teacher
+forcing.
+\begin{plainwords}
+The deterministic model's long-range guesses fade like a photocopy of a photocopy. The
+Rectifier is trained to answer: ``what would the deterministic model have predicted if it
+were only one step away?'' --- restoring contrast. Only then does the Generator add the
+weather's genuine randomness.
+\end{plainwords}
+
+\begin{figure}[h]\centering
+\begin{tikzpicture}[node distance=4mm and 8mm]
+\node[data] (in) {5 radar frames};
+\node[block, right=of in] (bb) {Backbone $D_{\theta_1}$\\(SimVP)};
+\node[data, right=of bb] (raw) {$\mu^{\text{raw}}_i$\\(shifted, blurry)};
+\node[expert, right=of raw] (rec) {Rectifier $\mathcal R_{\theta_2}$\\(flow matching)};
+\node[data, right=of rec] (mrec) {$\mu^{\text{rec}}_i$};
+\node[expert, below=8mm of mrec] (gen) {Generator $\mathcal G_{\theta_3}$\\(flow matching)};
+\node[data, left=of gen] (out) {$\hat y_i$: sharp,\\stochastic frames};
+\draw[arr] (in)--(bb); \draw[arr] (bb)--(raw); \draw[arr] (raw)--(rec);
+\draw[arr] (rec)--(mrec); \draw[arr] (mrec)--(gen); \draw[arr] (gen)--(out);
+\draw[arr, dashed] (out) to[bend left=25] (gen);
+\end{tikzpicture}
+\caption{RectiCast: three-stage cascade; the Rectifier decouples systematic shift from stochasticity.}
+\end{figure}
+
+\section{Metrics and results}
+CSI, pooled CSI$_4$/CSI$_{16}$, HSS, SSIM, LPIPS. SEVIR: CSI 0.3269 vs.\ DiffCast 0.3105,
+CasCast 0.3041; gains grow with lead time. Ablations: no Generator $\Rightarrow$ LPIPS
+0.19$\to$0.30 (loses texture); no Rectifier $\Rightarrow$ CSI $-4$--$7\%$; and crucially,
+having the Rectifier learn the \emph{residual} $y-\mu^{\text{raw}}$ beats learning $y$
+directly (0.3161 vs.\ 0.3071 CSI) --- explicit shift decoupling wins.
+
+\begin{lesson}
+Directly applicable warning for any ``expert that fixes the base model'': the corrector
+must be trained on the base model's \emph{actual degraded outputs} (not ground-truth-fed
+inputs), and it should predict a \emph{residual/rectification}, not the target from
+scratch. Their segment-index conditioning ($i$ = how degraded) maps to conditioning our
+correctors on the base model's predicted intensity bin --- the analog of ``how far into the
+tail are we.''
+\end{lesson}
+
+%% ==========================================================================
+%%  ch09-refine
+%% ==========================================================================
+\chapter{ReFine: Reweighting + Fine-Tuning for Extremes}\label{ch:refine}
+
+\noindent\textbf{Paper:} \emph{ReFine: Boosting Time Series Prediction of Extreme Events by Reweighting and Fine-tuning}, arXiv:2409.14232. \url{https://arxiv.org/abs/2409.14232}
+
+\section{Problem and motivation}
+Extreme events are rare in training but are the whole evaluation target --- an
+out-of-distribution / long-tail mismatch. ReFine is a \emph{model-agnostic training recipe}
+(not an architecture): first reweight to emphasize extremes, then fine-tune on extremes only.
+
+\section{Data and task}
+Four datasets ($\approx$1:19 extreme:normal): Beijing PM2.5, Jena climate, Spain
+electricity, Florida water. Lookback $\alpha=72$\,h, horizon $\beta\in\{12,24\}$; extremes =
+above the 95th percentile $\xi$. 70/15/15 split; validation/test contain only extremes.
+
+\section{Method}
+\subsection{Reweighting} Weighted objective
+$\theta^*=\arg\min_\theta \frac1N\sum_i w_i\ell_i(\theta)$, with three weight schemes:
+\emph{IPF} (inverse bin frequency $w_j=1/n_j$, 20 bins); \emph{EVT} (fit a Generalized
+Pareto tail, weight $w_i=1/(1-F(y_i))$ above threshold $\mu$, constant $c$ below); and
+\emph{meta-learning} bilevel optimization:
+\begin{align}
+\hat\theta_{t+1}&=\theta_t-\phi\nabla\Big(\tfrac1n\sum_i w_{i,t}\ell_i(\theta_t)\Big),\\
+\hat w_{i,t+1}&=w_{i,t}-\eta\nabla\Big(\tfrac1m\sum_j \ell^e_j(\hat\theta_{t+1}(w_t))\Big),\quad
+\tilde w=\max(\hat w,0),\\
+w_{i,t+1}&=\frac{\tilde w_{i,t+1}}{\sum_j\tilde w_{j,t+1}+\delta(\cdot)},\qquad
+\theta_{t+1}=\theta_t-\phi\nabla\Big(\tfrac1n\sum_i w_{i,t+1}\ell_i(\theta_t)\Big).
+\end{align}
+The meta-loss is the loss on an \emph{extreme-only} evaluation batch; a convergence lemma
+guarantees monotone descent for $\phi\le 2n/(L\sigma^2)$.
+\begin{plainwords}
+Instead of guessing how much to up-weight rare samples, ReFine \emph{learns} the weights by
+asking: ``which weighting, if I took one training step with it, would most improve accuracy
+on a held-out batch of pure extremes?'' The weights are tuned to serve the tail directly.
+\end{plainwords}
+
+\subsection{Fine-tuning} Train reweighted model on all data, freeze early layers, retrain
+later layers on extremes only with $L_2$ ($\lambda_2=10^{-6}$):
+\begin{equation}
+\mathcal L_{\text{finetune}}=\tfrac1P\sum_i \ell(\hat y_i^{\text{ext}},y_i^{\text{ext}})+\lambda_2\lVert\theta_{\text{unfrozen}}\rVert_2^2 .
+\end{equation}
+
+\begin{figure}[h]\centering
+\begin{tikzpicture}[node distance=5mm and 10mm]
+\node[data] (all) {all data\\(normal+extreme)};
+\node[gate, right=of all] (rw) {learn weights\\$w_i$ (meta)};
+\node[block, right=of rw] (m1) {train model\\weighted loss};
+\node[block, right=of m1] (ft) {freeze early,\\fine-tune late\\on extremes};
+\node[data, right=of ft] (out) {extreme-robust\\predictor};
+\draw[arr] (all)--(rw); \draw[arr] (rw)--(m1); \draw[arr] (m1)--(ft); \draw[arr] (ft)--(out);
+\node[data, above=5mm of rw] (ext) {extreme-only\\eval batch};
+\draw[arr] (ext)--(rw);
+\end{tikzpicture}
+\caption{ReFine: task division across \emph{training phases} rather than architecture.}
+\end{figure}
+
+\section{Results and ablations}
+Meta-learning beats IPF/EVT and all sequence baselines by 4--20\% RMSE on extremes
+(e.g.\ electricity load MAE $-18.6\%$). Fine-tuning adds 1--8\% for the heuristic weightings
+but little on top of meta-learning (already near-optimal). Data-composition ablation: training
+on \emph{both} normal+extreme beats either alone --- exclusive extreme training overfits
+(PM2.5 MAE 37.8 both vs.\ 47.5 extreme-only).
+
+\begin{lesson}
+Two lessons for the binned-expert plan. (1) The cheapest ``very-high expert'' may not be a
+new network at all --- it can be the base model \emph{fine-tuned} on heavy-rain tiles with
+early layers frozen; ReFine shows this recovers much of the gain at a fraction of the
+parameters and transfer risk. (2) Their ablation is a red flag for us: an expert trained
+\emph{only} on its bin overfits; per-bin experts should still see neighbouring bins (or be
+regularized toward the base model) rather than being isolated. Meta-learned weights are a
+principled alternative to hand-tuned bin weights, but add bilevel-optimization complexity.
+\end{lesson}
+
+%% ==========================================================================
+%%  ch10-briefs
+%% ==========================================================================
+\chapter{Brief Profiles: VMU-Diff, Huayu, Spatial MoE}\label{ch:briefs}
+
+These three papers are included for completeness of the pattern space; public detail is
+thinner than for the chapters above, so each is summarized compactly.
+
+\section{VMU-Diff --- coarse-to-fine multi-source diffusion}
+\emph{arXiv:2605.14597.} \url{https://arxiv.org/pdf/2605.14597}
+
+\textbf{Idea:} fuse radar (reflectivity, velocity, differential reflectivity, multiple
+elevations) and satellite (IR brightness temperature, VIS, water vapour), predict a
+deterministic coarse mean, then refine with a conditional diffusion model.
+\begin{align}
+\hat Y_{\text{coarse}}&=f_{\text{det}}(X_{\text{radar}},X_{\text{sat}}),\\
+q(y_t\mid y_0)&=\sqrt{\bar\alpha_t}\,y_0+\sqrt{1-\bar\alpha_t}\,\epsilon,\qquad
+p_\theta(y_{t-1}\mid y_t)=\mathcal N(y_{t-1};\mu_\theta(y_t,t,c),\sigma_t^2 I),
+\end{align}
+condition $c=(\hat Y_{\text{coarse}},X_{\text{radar}},X_{\text{sat}})$. Loss
+$\mathcal L=\mathcal L_{\text{det}}+\lambda\mathcal L_{\text{diff}}$ with
+$\mathcal L_{\text{diff}}=\mathbb E_{t,\epsilon}\lVert\epsilon-\epsilon_\theta(y_t,t,c)\rVert^2$.
+Metrics CSI/POD/FAR/CRPS; diffusion adds $\sim$5--15\% CRPS over coarse-only.
+\begin{plainwords}
+Same coarse-mean-then-sharpen skeleton as RectiCast, but the sharpener is a diffusion model
+and the novelty is multi-sensor fusion feeding the conditioning.
+\end{plainwords}
+
+\section{Huayu --- IR-only real-time GEO estimation}
+\emph{arXiv:2512.15222.} \url{https://arxiv.org/abs/2512.15222}
+
+FengYun-4B infrared only, 120$^\circ\times$120$^\circ$, 15-min / $0.05^\circ$ (finer than
+IMERG's 30-min/$0.1^\circ$). Validated against gauges: CSI 0.693 vs.\ IMERG Final 0.670
+($+3.43\%$). Architecture detail is not public in the abstract, but the headline claim
+matters: \emph{IR-only can beat multi-sensor microwave products}, echoing Oya.
+\begin{lesson}
+Reinforces that our IR-only input is not a handicap --- two independent teams (Oya, Huayu)
+show GEO-IR models matching or beating the gauge-corrected PMW gold standard. The ceiling
+is high; the bottleneck is architecture and loss, not the sensor.
+\end{lesson}
+
+\section{Spatial Mixture-of-Experts}
+\emph{arXiv:2211.13491 (NeurIPS 2022).} \url{https://arxiv.org/abs/2211.13491}
+
+Introduces a sparsely-gated SMoE layer that ``learns spatial structure in the input domain
+and routes experts at a fine-grained level'' --- i.e.\ the gate depends on \emph{location},
+breaking translation equivariance on purpose (weather is not translation-invariant: the
+ITCZ, orography, coastlines are fixed). Training uses a \emph{self-supervised routing loss}
+plus \emph{damping of expert errors}; reports state-of-the-art medium-range weather
+prediction. Full equations require the PDF.
+\begin{plainwords}
+Where PA-Net routes by how-much-it-rains, Spatial MoE routes by where-on-the-map-you-are.
+Both reject the assumption that one shared function fits all pixels.
+\end{plainwords}
+\begin{lesson}
+A location-aware gate is an alternative axis to intensity for us: certain geographies (our
+disjoint eval climates) may deserve their own experts. But given our binding transfer
+constraint and disjoint train/eval climates, a location gate is the \emph{riskiest} option
+--- it can memorize training geography and fail on unseen climates. Prefer intensity gating,
+which is climate-agnostic.
+\end{lesson}
+
+%% ==========================================================================
+%%  ch11-synthesis
+%% ==========================================================================
+\chapter{Cross-Paper Synthesis: The Patterns}\label{ch:synthesis}
+
+\section{The canonical pipeline shared by all eleven papers}
+Stripped of vocabulary, every paper implements the same five-stage skeleton. This is the
+pattern the survey was meant to reveal.
+
+\begin{figure}[h]\centering
+\begin{tikzpicture}[node distance=4mm and 7mm]
+\node[data] (in) {\textbf{1. Inputs}\\multi-channel fields};
+\node[block, right=of in] (enc) {\textbf{2. Shared encoder}\\context features};
+\node[gate, right=of enc] (split) {\textbf{3. Split}\\intensity / band /\\stage / modality};
+\node[expert, above right=4mm and 8mm of split] (eA) {Expert: head\\(light rain)};
+\node[expert, right=8mm of split] (eB) {Expert: mid};
+\node[expert, below right=4mm and 8mm of split] (eC) {Expert: tail\\(heavy/extreme)};
+\node[block, right=26mm of split] (fuse) {\textbf{4. Fuse/refine}\\(weights or refiner)};
+\node[data, right=of fuse] (out) {\textbf{5. Output}\\+ tail-aware loss};
+\draw[arr] (in)--(enc); \draw[arr] (enc)--(split);
+\draw[arr] (split)--(eA); \draw[arr] (split)--(eB); \draw[arr] (split)--(eC);
+\draw[arr] (eA)--(fuse); \draw[arr] (eB)--(fuse); \draw[arr] (eC)--(fuse);
+\draw[arr] (fuse)--(out);
+\end{tikzpicture}
+\caption{The universal skeleton. Papers differ only in \emph{what defines the split} and
+\emph{whether the split is learned or hard-wired}.}
+\end{figure}
+
+\section{Comparative table of complete pipelines}
+{\footnotesize
+\begin{longtable}{@{}p{1.9cm}p{2.5cm}p{2.4cm}p{2.6cm}p{3.2cm}@{}}
+\toprule
+Paper & Input $\to$ target & Split mechanism & Loss & Headline tail result \\
+\midrule
+\endhead
+PA-Net & ERA5 15 ch $\to$ 5 rain classes & \#experts per token from intensity thresholds & Soft Dice + equity + entropy + curriculum & rainstorm IoU $+10.8$ over TAU \\
+KG-AMoE & 19 vars, 6 physical groups $\to$ rate & soft router over 16 diverse MLPs & MSE + weight-diversity & MAE 0.212 vs 0.309 plain MoE \\
+MP-MoE & GFS feats $\to$ gauge rain & softmax gate over NWP members & $(1{-}\lambda)$MSE $+\lambda$ MP-distance & CSI-M 0.216 vs 0.121 \\
+DPSformer & TIGGE 27 ch $\to$ 6 classes & hard dual branch (+ full-res heavy branch) & Dice(heavy only) + WCE/BLV + LA & CSI@50mm 0.067 vs 0.050 \\
+Oya & GEO VIS/NIR/IR $\to$ GPM CORRA & detect $\times$ conditional log-rate & weighted BCE; $L_2$ w/ LDS & CSI 0.521 $>$ IMERG Final 0.414 \\
+Leadsee & 69 ch circulation $\to$ CMORPH & none (loss only, 92 bins) & $W_i\propto[-\log P]^2$ MSE & TS 0.185 / FSS 0.570 @25mm \\
+WADEPre & radar $\to$ radar & wavelet band (A-Net/D-Net) & MSE + ZNCC + level-weighted + mixed & CSI-219 $+41\%$ \\
+RectiCast & radar $\to$ radar & backbone / rectifier / generator & flow matching $\times3$ & CSI 0.327 vs 0.311 \\
+ReFine & generic TS & training phases & meta-learned weights; extreme fine-tune & 4--20\% RMSE on extremes \\
+VMU-Diff & radar+sat $\to$ rain & coarse mean / diffusion refine & MSE + diffusion & $\sim$5--15\% CRPS \\
+Spatial MoE & weather fields & location-dependent sparse gate & self-supervised routing loss & SOTA medium-range \\
+\bottomrule
+\end{longtable}
+}
+
+\section{Seven patterns that recur}
+\begin{enumerate}[leftmargin=1.5em]
+\item \textbf{Capacity should track importance, not frequency.} Stated explicitly by PA-Net,
+  implicitly by every other paper. This is the thesis of the whole field.
+\item \textbf{Representation beats calibration.} DPSformer's central result: naive transfer of
+  CV long-tail methods (focal, logit adjustment, resampling) gives \emph{zero or negative}
+  gains, while a dedicated heavy-rain feature branch works. Loss-only fixes are the floor,
+  not the ceiling.
+\item \textbf{Thresholds come from the empirical CDF.} PA-Net (75th/95th percentile),
+  Leadsee (92 adaptive bins), ReFine (95th percentile), Oya (LDS kernel density). Nobody
+  guesses cutoffs --- consistent with our own rule to derive hyperparameters from the data.
+\item \textbf{Correctors predict residuals, conditioned on degradation level.} RectiCast's
+  ablation proves residual targets beat absolute targets, and conditioning on ``how
+  degraded'' (segment index) is what makes the correction well-posed.
+\item \textbf{Every split needs a fusion repair step.} WADEPre's Refiner, DPSformer's
+  adaptive offset fusion, PA-Net's renormalized gate weights. Splitting creates seams;
+  budget a module for them.
+\item \textbf{Curricula run coarse$\to$fine / common$\to$rare.} PA-Net ramps $\eta,\alpha_w$
+  from zero; WADEPre anneals $w(t)$ (its single largest loss ablation); ReFine fine-tunes on
+  extremes last. Nobody starts on the tail.
+\item \textbf{Isolated tail training overfits.} ReFine's data-composition ablation
+  (extreme-only training is worse than mixed) and Leadsee's drizzle overestimation are two
+  faces of the same failure. Experts must retain contact with the full distribution.
+\end{enumerate}
+
+\section{Ranked by similarity to our problem}
+\begin{enumerate}[leftmargin=1.5em]
+\item \textbf{Oya} --- same sensors (GEO IR/VIS), same target (GPM radar), same sparse-swath
+  masked supervision, same long tail. Read first; its LDS ablation ($+0.057$ CSI at extremes,
+  free) is the single highest value-per-line change available to us.
+\item \textbf{DPSformer} --- same job (a model correcting a base precipitation field under a
+  long tail), and it supplies the diagnosis (features, not calibration) plus a per-branch
+  loss recipe that is directly a bin-expert design.
+\item \textbf{PA-Net} --- the intensity-routing idea in its purest form; take the
+  threshold-from-CDF budget mechanism and the router regularizers, note that it needs an
+  intensity \emph{prior} at inference.
+\item \textbf{Leadsee-Precip} --- the loss-only control experiment we should run before
+  building anything.
+\item \textbf{RectiCast / ReFine} --- methodology guardrails for training correctors
+  (residual targets, predicted-not-true inputs, don't isolate the tail).
+\item \textbf{Huayu, MP-MoE, WADEPre, KG-AMoE, VMU-Diff, Spatial MoE} --- pattern breadth;
+  useful analogies, weaker direct transfer.
+\end{enumerate}
+
+\section{What this implies for the mid/high/very-high expert design}
+The literature supports the plan but narrows it sharply:
+\begin{itemize}[leftmargin=1.5em]
+\item Gate on the \emph{base model's predicted} intensity, never on ground-truth bins
+  (RectiCast), and use hard, CDF-derived thresholds rather than a learned gate (PA-Net's
+  budget is hard; only expert identity is learned) --- learned gates are the component most
+  likely to overfit training climate, which is our binding constraint.
+\item Make each expert predict a \emph{residual} on top of the base prediction, with a
+  Dice/CSI-style loss restricted to its own bin (DPSformer), while still seeing neighbouring
+  bins during training (ReFine).
+\item Add a light fusion/blend layer across bin boundaries and ablate it (WADEPre).
+\item Establish the loss-only baselines first --- LDS (Oya) and information-balance weights
+  (Leadsee) --- because if a one-line loss change captures most of the tail gain, the expert
+  architecture must beat it on \emph{transfer}, not just CV, to be worth adopting.
+\end{itemize}
+
+\end{document}

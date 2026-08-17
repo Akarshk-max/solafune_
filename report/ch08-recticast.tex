@@ -1,0 +1,86 @@
+\documentclass[main.tex]{subfiles}
+\begin{document}
+
+\chapter{RectiCast: Rectifying Distribution Shift in Cascades}\label{ch:recticast}
+
+\noindent\textbf{Paper:} \emph{RectiCast: Rectifying Distribution Shift in Cascaded Precipitation Nowcasting}, arXiv:2511.17628. \url{https://arxiv.org/abs/2511.17628}
+
+\section{Problem and motivation}
+Cascaded nowcasters feed a deterministic model's mean $\mu$ into a generative model. But the
+deterministic mean drifts and blurs with lead time (temporal distribution shift), so the
+generative stage is forced to learn a \emph{mixture} of systematic shift and genuine local
+stochasticity --- the two interfere. RectiCast inserts a \emph{Rectifier} that removes the
+shift before the \emph{Generator} adds stochastic detail.
+
+\section{Input data}
+SEVIR (20{,}394 sequences 2017--2020, 1\,km, 5-min) and MeteoNet (France 2016--2018);
+downsampled to $128\times128$; predict 20 frames from 5.
+
+\section{Architecture}
+Three stages, flow matching (FM) throughout. FM preliminaries: trajectory
+$x_t=(1-t)\epsilon+tx$, loss $L_{FM}=\lVert f_\theta(x_t,t)-(x-\epsilon)\rVert^2$, Euler
+sampling $x_{t+\Delta t}=x_t+\Delta t\,f_\theta(x_t,t)$.
+
+\textbf{1. Backbone} $D_{\theta_1}$: $\mathcal L_{\theta_1}=\mathbb E\lVert\mu^{\text{raw}}-y\rVert^2$.
+
+\textbf{2. Rectifier} $\mathcal R_{\theta_2}$: horizon cut into $m$-frame segments; learns
+$p_{\theta_2}(\mu_i^{\text{rec}}\mid \mu_i^{\text{raw}},\mu_{i-1}^{\text{rec}},i)$ where the
+rectification target is the backbone's \emph{first-segment} (i.e.\ unshifted) prediction
+$\mu_i^{\text{rec}}=D_{\theta_1}(s_{i-1})_1$:
+\begin{equation}
+\mathcal L_{\theta_2}=\mathbb E\Big\lVert
+\mathcal R_{\theta_2}(z_t,\mu_i^{\text{raw}},\mu_{i-1}^{\text{rec}},i,t)-(\mu_i^{\text{rec}}-\epsilon)
+\Big\rVert^2,\qquad z_t=(1-t)\epsilon+t\mu_i^{\text{rec}}.
+\end{equation}
+
+\textbf{3. Generator} $\mathcal G_{\theta_3}$: learns local stochasticity conditioned on the
+rectified mean:
+\begin{equation}
+\mathcal L_{\theta_3}=\mathbb E\Big\lVert
+\mathcal G_{\theta_3}(z_t,\hat y_{i-1},\mu_i^{\text{rec}},t)-(y_i-\epsilon)
+\Big\rVert^2,\qquad z_t=(1-t)\epsilon+ty_i .
+\end{equation}
+Both are U-Nets with spatio-temporal blocks; conditions enter by channel concatenation
+(fine detail) and FiLM side-injection in deep layers only (large-scale guidance, prevents
+shortcuts). Training: backbone first, then Rectifier and Generator in parallel with teacher
+forcing.
+\begin{plainwords}
+The deterministic model's long-range guesses fade like a photocopy of a photocopy. The
+Rectifier is trained to answer: ``what would the deterministic model have predicted if it
+were only one step away?'' --- restoring contrast. Only then does the Generator add the
+weather's genuine randomness.
+\end{plainwords}
+
+\begin{figure}[h]\centering
+\begin{tikzpicture}[node distance=4mm and 8mm]
+\node[data] (in) {5 radar frames};
+\node[block, right=of in] (bb) {Backbone $D_{\theta_1}$\\(SimVP)};
+\node[data, right=of bb] (raw) {$\mu^{\text{raw}}_i$\\(shifted, blurry)};
+\node[expert, right=of raw] (rec) {Rectifier $\mathcal R_{\theta_2}$\\(flow matching)};
+\node[data, right=of rec] (mrec) {$\mu^{\text{rec}}_i$};
+\node[expert, below=8mm of mrec] (gen) {Generator $\mathcal G_{\theta_3}$\\(flow matching)};
+\node[data, left=of gen] (out) {$\hat y_i$: sharp,\\stochastic frames};
+\draw[arr] (in)--(bb); \draw[arr] (bb)--(raw); \draw[arr] (raw)--(rec);
+\draw[arr] (rec)--(mrec); \draw[arr] (mrec)--(gen); \draw[arr] (gen)--(out);
+\draw[arr, dashed] (out) to[bend left=25] (gen);
+\end{tikzpicture}
+\caption{RectiCast: three-stage cascade; the Rectifier decouples systematic shift from stochasticity.}
+\end{figure}
+
+\section{Metrics and results}
+CSI, pooled CSI$_4$/CSI$_{16}$, HSS, SSIM, LPIPS. SEVIR: CSI 0.3269 vs.\ DiffCast 0.3105,
+CasCast 0.3041; gains grow with lead time. Ablations: no Generator $\Rightarrow$ LPIPS
+0.19$\to$0.30 (loses texture); no Rectifier $\Rightarrow$ CSI $-4$--$7\%$; and crucially,
+having the Rectifier learn the \emph{residual} $y-\mu^{\text{raw}}$ beats learning $y$
+directly (0.3161 vs.\ 0.3071 CSI) --- explicit shift decoupling wins.
+
+\begin{lesson}
+Directly applicable warning for any ``expert that fixes the base model'': the corrector
+must be trained on the base model's \emph{actual degraded outputs} (not ground-truth-fed
+inputs), and it should predict a \emph{residual/rectification}, not the target from
+scratch. Their segment-index conditioning ($i$ = how degraded) maps to conditioning our
+correctors on the base model's predicted intensity bin --- the analog of ``how far into the
+tail are we.''
+\end{lesson}
+
+\end{document}

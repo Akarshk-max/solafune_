@@ -1,0 +1,226 @@
+\chapter{ReFine --- Split by Training Phase, Not Architecture}\label{ch:refine}
+
+\begin{center}\small
+\emph{ReFine: Boosting Time Series Prediction of Extreme Events by Reweighting and
+Fine-tuning}, arXiv:2409.14232. \url{https://arxiv.org/abs/2409.14232}
+\end{center}
+
+\noindent The cheapest expert in this booklet: no new architecture at all. Take the model you
+already have, and split the \emph{training} instead.
+
+\section{The problem in one page}
+Extreme events are rare in training data but are the entire evaluation target. ReFine frames
+this as an out-of-distribution problem: you train on one distribution (mostly normal) and are
+tested on another (only extremes).
+
+Their proposal has two steps, both applicable to any architecture:
+\begin{enumerate}[nosep,leftmargin=2em]
+\item \textbf{Reweight} --- train on everything, but weight extreme samples more.
+\item \textbf{Fine-tune} --- then continue training on extremes only, with early layers frozen.
+\end{enumerate}
+
+\begin{keyidea}
+This is a "mixture of experts" where the experts are the \emph{same network at different
+stages of training}. It costs one extra training run and zero extra parameters at inference.
+For us it is the natural first experiment: it produces a heavy-rain expert without designing
+anything.
+\end{keyidea}
+
+\section{The data journey}
+Four datasets with roughly 1:19 extreme-to-normal ratios: Beijing PM2.5, Jena climate, Spain
+electricity, Florida water levels. Lookback 72 hours; horizon 12 or 24 steps. \textbf{Extreme}
+is defined as above the 95th percentile. Split 70/15/15, with validation and test containing
+\emph{only} extremes.
+
+\begin{plainwords}
+Note the evaluation design: they score exclusively on extremes. This mirrors our situation ---
+we are judged on heavy-rain skill, not on average error over a mostly-dry map. If you evaluate
+on everything, improvements at the tail vanish into the average and you cannot see what you
+are doing.
+\end{plainwords}
+
+\section{The three reweighting schemes}
+The objective throughout:
+\begin{equation}
+\theta^*=\arg\min_{\theta}\ \frac1N\sum_{i=1}^{N} w_i\,\ell_i(\theta)
+\end{equation}
+
+\subsection{Scheme 1: inverse frequency (IPF)}
+Build a 20-bin histogram; weight each bin by $w_j = 1/n_j$ where $n_j$ is its count. Simple,
+and essentially what Oya's LDS does without the smoothing.
+
+\subsection{Scheme 2: Extreme Value Theory (EVT)}
+Fit a Generalized Pareto Distribution to the tail:
+\begin{equation}
+G_\xi(z)=
+\begin{cases}
+1-\exp(e^{-z}), & \xi=0\\
+1-(1+\xi z)^{-1/\xi}, & \xi\ne0
+\end{cases}
+\qquad
+w_i=
+\begin{cases}
+\dfrac{1}{1-F(y_i)}, & y_i\ge\mu\\[1ex]
+c, & y_i<\mu
+\end{cases}
+\end{equation}
+
+\begin{symbols}
+\begin{tabular}{@{}ll@{}}
+$\mu$ & threshold above which we call something a tail event \\
+$\sigma$ & scale parameter --- how spread out the tail is \\
+$\xi$ & shape parameter --- how heavy the tail is; larger means more extreme outliers \\
+$F(y_i)$ & fitted probability of seeing a value below $y_i$ \\
+$1-F(y_i)$ & probability of exceeding it --- tiny for extremes \\
+$c$ & a small constant weight for non-extreme samples \\
+\end{tabular}
+\end{symbols}
+
+\begin{plainwords}
+Rather than trusting the raw histogram --- which is unreliable exactly where data is scarcest
+--- fit a statistical distribution known to describe tails, and read the weights off the fitted
+curve. This gives sensible weights even for magnitudes never actually observed.
+
+Worth knowing for us: extreme value theory is the standard tool in hydrology and flood
+engineering. If our GPM label histogram is ragged at the top end, fitting a Pareto tail is a
+more principled way to set bin thresholds than eyeballing percentiles.
+\end{plainwords}
+
+\subsection{Scheme 3: meta-learned weights --- the best performer}
+Instead of choosing a formula, \emph{learn} the weights:
+\begin{align}
+\hat\theta_{t+1}&=\theta_t-\phi\nabla\Big(\tfrac1n\sum_i w_{i,t}\,\ell_i(\theta_t)\Big)\\
+\hat w_{i,t+1}&=w_{i,t}-\eta\nabla\Big(\tfrac1m\sum_j \ell^e_j\big(\hat\theta_{t+1}(w_t)\big)\Big)\\
+\tilde w_{i,t+1}&=\max(\hat w_{i,t+1},\,0)\\
+w_{i,t+1}&=\frac{\tilde w_{i,t+1}}{\sum_j\tilde w_{j,t+1}+\delta(\cdot)}\\
+\theta_{t+1}&=\theta_t-\phi\nabla\Big(\tfrac1n\sum_i w_{i,t+1}\,\ell_i(\theta_t)\Big)
+\end{align}
+
+\begin{symbols}
+\begin{tabular}{@{}ll@{}}
+$\ell_i$ & loss on training sample $i$ \\
+$\ell^e_j$ & loss on an \textbf{extreme-only} evaluation batch \\
+$\phi$ & learning rate for the model \\
+$\eta$ & learning rate for the weights \\
+$\hat\theta_{t+1}$ & a \emph{trial} model update, not yet committed \\
+$\max(\cdot,0)$ & weights may not go negative \\
+final division & normalise weights so the overall gradient scale is unchanged \\
+$m$, $n$ & sizes of the extreme-eval batch and the training batch \\
+\end{tabular}
+\end{symbols}
+
+\begin{plainwords}
+Read it as a four-move loop:
+
+\emph{Move 1.} Take a trial training step with the current weights --- do not commit it.
+
+\emph{Move 2.} Evaluate that trial model on a batch of pure extremes. Ask: which training
+samples, had they been weighted more, would have improved this extreme score? That question is
+answered by a gradient with respect to the weights.
+
+\emph{Move 3.} Nudge the weights accordingly, clip negatives, renormalise.
+
+\emph{Move 4.} Now take the real training step with the improved weights.
+
+This is \textbf{bilevel optimisation} --- an optimisation whose objective is defined by the
+result of another optimisation. It is expensive (roughly two to three times normal training
+cost) but it removes the guesswork: the weights are tuned directly to serve extreme-event
+performance rather than chosen from a formula and hoped for.
+\end{plainwords}
+
+The paper proves a convergence guarantee: under Lipschitz smoothness with learning rate
+$\phi \le 2n/(L\sigma^2)$, the evaluation loss does not increase,
+$\mathcal L(\theta_{t+1}) \le \mathcal L(\theta_t)$.
+
+\section{The fine-tuning phase}
+\begin{equation}
+\mathcal L_{\text{finetune}}=\tfrac1P\sum_i \ell\big(\hat y_i^{\text{ext}},y_i^{\text{ext}}\big)
++\lambda_2\lVert\theta_{\text{unfrozen}}\rVert_2^2
+\end{equation}
+
+\begin{symbols}
+\begin{tabular}{@{}ll@{}}
+$P$ & number of extreme samples (small) \\
+$\theta_{\text{unfrozen}}$ & only the later layers; earlier ones are frozen \\
+$\lambda_2$ & $L_2$ regularisation strength, $10^{-6}$ \\
+$\lVert\theta\rVert_2^2$ & penalty on large weights, discouraging memorisation \\
+\end{tabular}
+\end{symbols}
+
+\begin{plainwords}
+Train normally with reweighting, then freeze the early layers and continue training the later
+ones on extremes alone. Early layers hold general knowledge (what weather patterns look like)
+and are protected; later layers specialise (what heavy rain specifically looks like). The $L_2$
+penalty guards against memorising the handful of extreme examples available.
+
+This is the cheapest possible heavy-rain expert: a copy of the base model, mostly frozen,
+briefly fine-tuned on heavy cases.
+\end{plainwords}
+
+\section{Results, and the ablation we must heed}
+Meta-learning beat every baseline and both heuristics:
+
+\begin{center}\small
+\begin{tabular}{@{}llrrr@{}}
+\toprule
+Dataset & Metric & Meta-learned & Best baseline & Improvement \\
+\midrule
+Electricity load & MAE & 1129.4 & 1386.9 & 18.6\% \\
+Electricity price & MAE & 3.52 & 3.71 & 7.9\% \\
+Pressure & MAE & 2.75 & 2.96 & 7.1\% \\
+PM2.5 & MAE & 35.18 & 37.68 & 6.6\% \\
+Water level & MAE & 0.106 & 0.115 & 7.8\% \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+Fine-tuning added 1--8\% on top of the heuristic weightings, but little on top of meta-learning
+--- suggesting meta-learned weights already extract most of the available gain.
+
+Now the ablation that should shape our design:
+
+\begin{center}\small
+\begin{tabular}{@{}lrrrr@{}}
+\toprule
+Training data composition & MAE (Pressure) & RMSE & MAE (PM2.5) & RMSE \\
+\midrule
+Normal samples only & 3.37 & 4.48 & 38.84 & 57.91 \\
+\textbf{Extreme samples only} & 3.26 & 4.41 & \textbf{47.50} & \textbf{65.75} \\
+\textbf{Both (unweighted)} & \textbf{3.11} & \textbf{4.17} & \textbf{37.76} & 58.87 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\begin{keyidea}
+Training \emph{only} on extremes is worse than training on everything --- dramatically so on
+PM2.5 (47.50 versus 37.76), and the model is evaluated only on extremes. An expert starved of
+context does not become more expert; it overfits its small slice and loses the general
+understanding that made the slice interpretable.
+
+For our binned experts this is a direct warning. A "very heavy rain expert" trained
+exclusively on very heavy rain tiles will likely be \emph{worse} at very heavy rain than one
+that also sees moderate rain. Experts need to overlap into neighbouring bins, or be
+regularised towards the base model, or both.
+\end{keyidea}
+
+\begin{lesson}
+\textbf{1. Run this before building any architecture.} Take our base model, fine-tune a copy on
+heavy-rain tiles with early layers frozen and $L_2$ regularisation. That is a heavy-rain
+expert for a few hours of compute and no design work. Combined with the loss-weighting
+baselines from Chapters~\ref{ch:oya} and \ref{ch:leadsee}, it defines the bar any real
+architecture must clear.
+
+\textbf{2. Do not isolate the experts.} Their strongest ablation says exclusive tail training
+backfires. Our per-bin experts should see neighbouring bins --- overlapping windows rather than
+hard partitions --- so each retains general rainfall understanding.
+
+\textbf{3. Meta-learned weights are available but probably not our first move.} They beat
+hand-set formulas by 4--20\%, at two to three times training cost and considerable complexity.
+Given that transfer, not fitting, is our binding constraint, a learned weighting tuned to our
+training climate carries risk that a fixed formula does not. Worth knowing; not worth starting
+with.
+
+\textbf{4. Evaluate on extremes only.} They restrict validation to extreme samples. We should
+report heavy-threshold CSI separately and prominently, not buried in an average that the dry
+majority dominates.
+\end{lesson}
